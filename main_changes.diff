@@ -1,0 +1,482 @@
+--- /tmp/main.before_reply.py	2026-12-04 16:13:13.241285330 +0000
++++ main.py	2026-12-05 11:22:11.071314000 +0000
+@@ -16,12 +16,13 @@
+ from collections.abc import AsyncIterator, Iterable, Mapping
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
++from email.message import EmailMessage
+ from pathlib import Path
+ from typing import Any
+ from urllib.parse import quote, urlencode, urlparse
+ 
+ import httpx
+-from fastapi import Depends, FastAPI, Header, HTTPException, Request
++from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+ from langchain_core.messages import AIMessage, HumanMessage
+@@ -36,7 +37,7 @@
+ 
+ import database
+ from agent_graph import build_agent_graph
+-from shopify_tools import ShopifyAPIError, dashboard_link, shopify_graphql
++from shopify_tools import _BACKGROUND_TASKS, ShopifyAPIError, _smtp_send, dashboard_link, shopify_graphql
+ 
+ logger = logging.getLogger("main")
+ 
+@@ -473,6 +474,53 @@
+     return products
+ 
+ 
++# --------------------------------------------------------------------------
++# Two-way human handoff helpers
++# --------------------------------------------------------------------------
++SUPPORT_PREFIX = "[Support Team]: "  # marks merchant replies inside the LangGraph history
++_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]")
++poll_limiter = SlidingWindowRateLimiter(limit=40, window=60.0)
++reply_limiter = SlidingWindowRateLimiter(limit=30, window=60.0)
++POLL_PAGE = 50
++TAKEOVER_STATUS = "waiting_for_agent"
++
++
++def _clean_chat_text(text: str, limit: int) -> str:
++    """Strip control characters (keeps newlines/tabs), normalise line breaks, trim, cap length."""
++    cleaned = _CONTROL_RE.sub("", text or "").replace("\r\n", "\n").replace("\r", "\n")
++    return cleaned.strip()[:limit]
++
++
++def _chat_message_view(row: dict[str, Any]) -> dict[str, Any]:
++    created = row.get("created_at")
++    return {
++        "id": int(row["id"]),
++        "sender": row["sender"],
++        "body": row["body"],
++        "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
++    }
++
++
++async def _sync_checkpoint(graph: Any, shop: str, conversation_id: str, message: Any) -> bool:
++    """Append a message to the LangGraph history so the AI and the transcript stay in sync.
++
++    Skipped (returns False) while a turn or a confirmation prompt is pending, so a human message
++    can never disturb an in-flight cancellation. The message is still stored in chat_messages.
++    """
++    thread_id = f"{shop}:{conversation_id}"
++    config = {"configurable": {"thread_id": thread_id}}
++    try:
++        async with _lock_for(thread_id):
++            snapshot = await graph.aget_state(config)
++            if snapshot.next or any(getattr(task, "interrupts", ()) for task in snapshot.tasks):
++                return False
++            await graph.aupdate_state(config, {"messages": [message]}, as_node="router")
++        return True
++    except Exception:  # noqa: BLE001 - never lose the human message because of a sync problem
++        logger.exception("Could not sync a handoff message into the checkpoint for %s", thread_id)
++        return False
++
++
+ QUOTA_REPLY = (
+     "This store's assistant has reached its monthly message limit. "
+     "Please contact the store directly for help."
+@@ -524,6 +572,28 @@
+     except PermissionError:
+         raise HTTPException(status_code=403, detail="Invalid conversation session") from None
+ 
++    # Human takeover: a merchant replied, so the AI stays silent. The shopper's message is stored for
++    # the merchant (and added to the history); no Gemini call and no AI quota is used.
++    if body.conversation_id is not None and await database.is_human_takeover(pool, shop, conversation_id):
++        text = _clean_chat_text(body.message, 2000)
++        if text:
++            try:
++                await database.add_chat_message(pool, shop, conversation_id, "shopper", text)
++            except LookupError:
++                pass
++            await _sync_checkpoint(graph, shop, conversation_id, HumanMessage(content=text))
++        return JSONResponse(
++            {
++                "conversation_id": conversation_id,
++                "session_secret": session_secret,
++                "reply": "",
++                "products": [],
++                "requires_confirmation": False,
++                "human_takeover": True,
++                "status": TAKEOVER_STATUS,
++            }
++        )
++
+     # Quota gate: one atomic counter per tenant per month (no Gemini call when exhausted).
+     if not await database.reserve_message(pool, shop, tenant.get("monthly_message_quota")):
+         return JSONResponse(
+@@ -664,6 +734,62 @@
+     return await _record_click(request, tenant, body, proxy.client_ip)
+ 
+ 
++class PollBody(BaseModel):
++    conversation_id: str = Field(max_length=64)
++    session_secret: str = Field(max_length=256)
++    after_id: int = Field(default=0, ge=0)
++
++
++async def _poll_messages(
++    request: Request, shop: str, conversation_id: str, session_secret: str, after_id: int, ip: str
++) -> JSONResponse:
++    """New merchant / system messages for the widget (shoppers' own messages are already on screen)."""
++    retry_after = poll_limiter.retry_after(f"poll:{shop}:{ip}")
++    if retry_after is not None:
++        raise HTTPException(
++            status_code=429, detail="Polling too fast", headers={"Retry-After": str(retry_after)}
++        )
++    pool = request.app.state.db_pool
++    state = await database.get_conversation_poll_state(pool, shop, conversation_id)
++    expected = state["session_secret"] if state else database.sha256_hex(secrets.token_urlsafe(16))
++    secret_ok = secrets.compare_digest(
++        expected.encode("utf-8"), database.sha256_hex(session_secret).encode("utf-8")
++    )
++    if state is None or not secret_ok or not state["is_active"]:
++        raise HTTPException(status_code=403, detail="Invalid conversation session")
++    rows = await database.get_chat_messages_since(pool, shop, conversation_id, after_id, limit=POLL_PAGE)
++    return JSONResponse(
++        {
++            "messages": [_chat_message_view(r) for r in rows if r["sender"] in ("merchant", "system")],
++            "last_id": rows[-1]["id"] if rows else after_id,
++            "human_takeover": state["human_takeover"],
++        },
++        headers={"Cache-Control": "no-store"},
++    )
++
++
++@app.get("/apps/ai-support/messages")
++async def poll_messages_get(
++    request: Request,
++    conversation_id: str = Query(max_length=64),
++    session_secret: str = Query(max_length=256),
++    after_id: int = Query(default=0, ge=0),
++    proxy: ProxyContext = Depends(verified_proxy),
++) -> JSONResponse:
++    # Note: the secret is in the query string here, so keep uvicorn access logs off in production.
++    return await _poll_messages(request, proxy.shop, conversation_id, session_secret, after_id, proxy.client_ip)
++
++
++@app.post("/apps/ai-support/messages")
++async def poll_messages_post(
++    body: PollBody, request: Request, proxy: ProxyContext = Depends(verified_proxy)
++) -> JSONResponse:
++    """Same as the GET route, with the session secret in the body instead of the URL."""
++    return await _poll_messages(
++        request, proxy.shop, body.conversation_id, body.session_secret, body.after_id, proxy.client_ip
++    )
++
++
+ # --------------------------------------------------------------------------
+ # Webhooks
+ # --------------------------------------------------------------------------
+@@ -1040,21 +1166,48 @@
+         <button type="button" @click="chatOpen = false" class="text-2xl leading-none text-slate-500" aria-label="Close">&times;</button>
+       </div>
+       <div x-show="chatMeta" class="border-b bg-slate-50 p-3 text-xs text-slate-600">
+-        <div>Customer: <span x-text="(chatMeta && chatMeta.customer_email) || 'not provided'"></span></div>
++        <div class="flex flex-wrap items-center justify-between gap-2">
++          <div>Customer: <span x-text="(chatMeta && chatMeta.customer_email) || 'not provided'"></span></div>
++          <div class="flex items-center gap-2">
++            <span class="rounded-full px-2.5 py-0.5 text-xs font-semibold"
++                  :class="chatMeta && chatMeta.human_takeover ? 'bg-amber-100 text-amber-800' : 'bg-green-100 text-green-800'"
++                  x-text="chatMeta && chatMeta.human_takeover ? 'Human takeover active' : 'AI active'"></span>
++            <button type="button" x-show="chatMeta && chatMeta.human_takeover" @click="release()" :disabled="replyBusy"
++                    class="rounded-lg border px-2.5 py-1 text-xs font-semibold hover:bg-white disabled:opacity-50">Hand back to AI</button>
++          </div>
++        </div>
+         <div class="mt-1 whitespace-pre-wrap" x-text="chatMeta && chatMeta.issue"></div>
+       </div>
+-      <div class="flex-1 space-y-3 overflow-y-auto p-4">
++      <div class="flex-1 space-y-3 overflow-y-auto p-4" x-ref="chatLog">
+         <p x-show="chatLoading" class="text-sm text-slate-500">Loading…</p>
+         <p x-show="chatError" class="text-sm text-red-600" x-text="chatError"></p>
+         <p x-show="!chatLoading && !chatError && messages.length === 0" class="text-sm text-slate-500">
+           No transcript is available for this ticket (the conversation may have been deleted).</p>
+         <template x-for="(m, i) in messages" :key="i">
+-          <div :class="m.role === 'customer' ? 'flex justify-end' : 'flex justify-start'">
+-            <div :class="m.role === 'customer' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-800'"
+-                 class="max-w-[85%] whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm" x-text="m.text"></div>
++          <div :class="m.role === 'customer' ? 'flex justify-end' : (m.role === 'system' ? 'flex justify-center' : 'flex justify-start')">
++            <div class="max-w-[85%]">
++              <p x-show="m.role === 'merchant'" class="mb-0.5 text-[11px] font-semibold text-emerald-700">Support Team</p>
++              <div :class="m.role === 'customer' ? 'bg-indigo-600 text-white' : (m.role === 'merchant' ? 'bg-emerald-100 text-emerald-900' : (m.role === 'system' ? 'bg-slate-50 text-xs text-slate-500' : 'bg-slate-100 text-slate-800'))"
++                   class="whitespace-pre-wrap rounded-2xl px-3 py-2 text-sm" dir="auto" x-text="m.text"></div>
++              <button type="button" x-show="m.role === 'merchant'" @click="saveFaq(i)"
++                      class="mt-1 text-[11px] font-semibold text-indigo-600 hover:underline">Save as FAQ</button>
++            </div>
+           </div>
+         </template>
+       </div>
++      <div class="border-t p-3">
++        <p x-show="replyErr" class="mb-1 text-xs text-red-600" x-text="replyErr"></p>
++        <p x-show="replyNote" class="mb-1 text-xs text-slate-500" x-text="replyNote"></p>
++        <textarea x-model="replyText" rows="3" maxlength="2000" dir="auto" @keydown.ctrl.enter="sendReply()"
++                  placeholder="Write a reply to the shopper…" class="w-full rounded-lg border px-3 py-2 text-sm"></textarea>
++        <div class="mt-2 flex items-center justify-between">
++          <span class="text-xs text-slate-400" x-text="replyText.length + ' / 2000'"></span>
++          <button type="button" @click="sendReply()" :disabled="replyBusy || !replyText.trim()"
++                  class="rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
++                  x-text="replyBusy ? 'Sending…' : 'Send reply'"></button>
++        </div>
++        <p class="mt-1 text-[11px] text-slate-400">Sending a reply pauses the AI for this chat until you hand it back (or after 24 hours without a reply).</p>
++      </div>
+     </aside>
+   </div>
+ 
+@@ -1122,6 +1275,7 @@
+   const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'dashboard' };
+   return {
+     settingsOpen: false, chatOpen: false, chatLoading: false, chatError: '', chatMeta: null, messages: [],
++    chatTicket: null, replyText: '', replyBusy: false, replyErr: '', replyNote: '',
+     form: init.settings, saving: false, saveMsg: '', saveFailed: false, newLink: '',
+     copy(text, el) {
+       if (!navigator.clipboard) return;
+@@ -1143,6 +1297,7 @@
+     },
+     async openChat(id) {
+       this.chatOpen = true; this.chatLoading = true; this.chatError = ''; this.messages = []; this.chatMeta = null;
++      this.chatTicket = id; this.replyText = ''; this.replyErr = ''; this.replyNote = '';
+       try {
+         const res = await fetch(base + '/tickets/' + encodeURIComponent(id) + '/transcript', { headers });
+         if (!res.ok) throw new Error();
+@@ -1153,6 +1308,56 @@
+       }
+       this.chatLoading = false;
+     },
++    scrollChat() {
++      this.$nextTick(() => { const el = this.$refs.chatLog; if (el) el.scrollTop = el.scrollHeight; });
++    },
++    async sendReply() {
++      const text = this.replyText.trim();
++      if (!text || this.replyBusy || !this.chatTicket) return;
++      this.replyBusy = true; this.replyErr = ''; this.replyNote = '';
++      try {
++        const res = await fetch(base + '/tickets/' + encodeURIComponent(this.chatTicket) + '/reply',
++          { method: 'POST', headers, body: JSON.stringify({ reply_text: text }) });
++        const data = await res.json().catch(() => ({}));
++        if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not send the reply.');
++        this.messages.push({ role: 'merchant', text: data.message.body });
++        if (this.chatMeta) this.chatMeta.human_takeover = true;
++        this.replyText = '';
++        this.replyNote = data.email === 'queued' ? 'Sent. The shopper was also emailed.' : 'Sent.';
++        this.scrollChat();
++      } catch (e) { this.replyErr = e.message || 'Could not send the reply.'; }
++      this.replyBusy = false;
++    },
++    async release() {
++      if (!this.chatTicket || this.replyBusy) return;
++      this.replyBusy = true; this.replyErr = ''; this.replyNote = '';
++      try {
++        const res = await fetch(base + '/tickets/' + encodeURIComponent(this.chatTicket) + '/release', { method: 'POST', headers });
++        if (!res.ok) throw new Error();
++        if (this.chatMeta) this.chatMeta.human_takeover = false;
++        this.messages.push({ role: 'system', text: 'You handed this chat back to the AI assistant.' });
++        this.scrollChat();
++      } catch (e) { this.replyErr = 'Could not hand the chat back. Please try again.'; }
++      this.replyBusy = false;
++    },
++    async saveFaq(index) {
++      const reply = this.messages[index];
++      if (!reply) return;
++      let question = '';
++      for (let i = index - 1; i >= 0; i--) {
++        if (this.messages[i].role === 'customer') { question = this.messages[i].text; break; }
++      }
++      if (!question) { alert('There is no shopper message above this reply to use as the question.'); return; }
++      if (!confirm('Add this to your FAQ so the AI can reuse it?\n\nQ: ' + question + '\nA: ' + reply.text)) return;
++      try {
++        const res = await fetch(base + '/faq/append', { method: 'POST', headers,
++          body: JSON.stringify({ question: question.slice(0, 500), answer: reply.text.slice(0, 2000) }) });
++        const data = await res.json().catch(() => ({}));
++        if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not save to the FAQ.');
++        this.replyNote = data.duplicate ? 'That answer is already in your FAQ.' : 'Saved to your FAQ.';
++        this.replyErr = '';
++      } catch (e) { this.replyErr = e.message || 'Could not save to the FAQ.'; }
++    },
+     async save() {
+       this.saving = true; this.saveMsg = ''; this.saveFailed = false;
+       try {
+@@ -1337,6 +1542,8 @@
+         else:
+             continue
+         text = _text_of(message.content)
++        if role == "assistant" and text.startswith(SUPPORT_PREFIX):
++            role, text = "merchant", text[len(SUPPORT_PREFIX):]
+         if text:
+             transcript.append({"role": role, "text": text[:4000]})
+         if len(transcript) >= 200:
+@@ -1359,17 +1566,172 @@
+             request.app.state.db_pool, "super-admin", "view_transcript", shop_domain,
+             {"ticket_id": ticket_id}, _client_ip(request),
+         )
+-    messages = await _load_transcript(request.app.state.graph, shop_domain, ticket["conversation_id"])
++    pool = request.app.state.db_pool
++    conversation_id = ticket["conversation_id"]
++    messages = await _load_transcript(request.app.state.graph, shop_domain, conversation_id)
++    human_takeover = False
++    try:
++        # Handoff messages that could not be written into the checkpoint (a turn was pending) are
++        # merged in here so the merchant always sees the complete conversation.
++        known = {(m["role"], m["text"]) for m in messages}
++        for row in await database.get_chat_messages_since(pool, shop_domain, conversation_id, 0, limit=200):
++            role = {"merchant": "merchant", "shopper": "customer"}.get(row["sender"])
++            if role and (role, row["body"]) not in known:
++                messages.append({"role": role, "text": row["body"]})
++        human_takeover = await database.is_human_takeover(pool, shop_domain, conversation_id)
++    except Exception:  # noqa: BLE001 - the transcript itself must still load
++        logger.exception("Could not load handoff messages for %s:%s", shop_domain, conversation_id)
+     return _json(
+         {
+             "ticket_id": ticket_id,
+             "customer_email": ticket.get("customer_email"),
+             "issue": ticket.get("issue"),
+             "messages": messages,
++            "human_takeover": human_takeover,
+         }
+     )
+ 
+ 
++class ReplyBody(BaseModel):
++    reply_text: str = Field(min_length=1, max_length=2000)
++
++
++class FaqAppendBody(BaseModel):
++    question: str = Field(min_length=1, max_length=500)
++    answer: str = Field(min_length=1, max_length=2000)
++
++
++async def _audit_if_founder(
++    request: Request, auth: "MerchantAuth", action: str, shop: str, details: dict[str, Any]
++) -> None:
++    """Founder actions inside a merchant dashboard are always audit-logged."""
++    if auth.source == "admin" or request.cookies.get("sa_imp") == "1":
++        await database.audit_log(
++            request.app.state.db_pool, "super-admin", action, shop, details, _client_ip(request)
++        )
++
++
++async def _send_reply_email(message: EmailMessage) -> None:
++    try:
++        await asyncio.to_thread(_smtp_send, message)
++    except Exception:  # noqa: BLE001
++        logger.exception("Could not email the merchant reply")
++
++
++def _queue_reply_email(tenant: dict[str, Any], ticket: dict[str, Any], text: str) -> str:
++    """Email the reply to the shopper (for those who closed the tab). Returns 'queued' or 'skipped'."""
++    to_email = str(ticket.get("customer_email") or "").strip()
++    if not to_email or not EMAIL_RE.match(to_email) or not os.environ.get("SMTP_HOST"):
++        return "skipped"
++    brand = re.sub(r"[\x00-\x1f]", " ", str(tenant.get("brand_name") or tenant.get("shop_domain") or "the store"))
++    brand = brand.strip()[:80] or "the store"
++    message = EmailMessage()
++    message["Subject"] = f"Reply from {brand} support"
++    message["From"] = os.environ.get("SMTP_FROM", "support-agent@localhost")
++    message["To"] = to_email
++    reply_to = str(tenant.get("escalation_email") or "").strip()
++    if reply_to and EMAIL_RE.match(reply_to):
++        message["Reply-To"] = reply_to  # replying to the email reaches the store team
++    footer = f"You are receiving this because you asked {brand} for help."
++    message.set_content(f"{text}\n\n--\n{footer}\n")
++    message.add_alternative(
++        f"<div style='white-space:pre-wrap;font-family:system-ui,sans-serif'>{html.escape(text)}</div>"
++        f"<p style='color:#6b7280;font-size:12px'>{html.escape(footer)}</p>",
++        subtype="html",
++    )
++    task = asyncio.create_task(_send_reply_email(message))
++    _BACKGROUND_TASKS.add(task)
++    task.add_done_callback(_BACKGROUND_TASKS.discard)
++    return "queued"
++
++
++@app.post("/merchant/{shop_domain}/tickets/{ticket_id}/reply")
++async def merchant_reply(
++    request: Request,
++    shop_domain: str,
++    ticket_id: int,
++    body: ReplyBody,
++    auth: MerchantAuth = Depends(merchant_auth),
++) -> JSONResponse:
++    """Merchant answers an escalated shopper: stored, shown live in the widget, AI paused."""
++    _require_csrf_header(request, auth)
++    if reply_limiter.retry_after(f"reply:{shop_domain}") is not None:
++        raise HTTPException(status_code=429, detail="Too many replies. Please wait a moment.")
++    text = _clean_chat_text(body.reply_text, 2000)
++    if not text:
++        raise HTTPException(status_code=422, detail="Reply cannot be empty")
++    pool = request.app.state.db_pool
++    ticket = await database.get_ticket(pool, shop_domain, ticket_id)  # scoped to this shop
++    if ticket is None:
++        raise HTTPException(status_code=404, detail="Ticket not found")
++    conversation_id = ticket["conversation_id"]
++    try:
++        message = await database.add_chat_message(pool, shop_domain, conversation_id, "merchant", text)
++    except LookupError:
++        raise HTTPException(status_code=404, detail="This conversation no longer exists") from None
++    await database.set_human_takeover(pool, shop_domain, conversation_id, True)
++    synced = await _sync_checkpoint(
++        request.app.state.graph, shop_domain, conversation_id, AIMessage(content=f"{SUPPORT_PREFIX}{text}")
++    )
++    email_status = _queue_reply_email(auth.tenant, ticket, text)
++    await _audit_if_founder(request, auth, "send_reply", shop_domain, {"ticket_id": ticket_id})
++    return _json(
++        {
++            "ok": True,
++            "message": _chat_message_view(message),
++            "human_takeover": True,
++            "memory_synced": synced,
++            "email": email_status,
++        }
++    )
++
++
++@app.post("/merchant/{shop_domain}/tickets/{ticket_id}/release")
++async def merchant_release(
++    request: Request,
++    shop_domain: str,
++    ticket_id: int,
++    auth: MerchantAuth = Depends(merchant_auth),
++) -> JSONResponse:
++    """Hand the conversation back to the AI."""
++    _require_csrf_header(request, auth)
++    pool = request.app.state.db_pool
++    ticket = await database.get_ticket(pool, shop_domain, ticket_id)
++    if ticket is None:
++        raise HTTPException(status_code=404, detail="Ticket not found")
++    await database.set_human_takeover(pool, shop_domain, ticket["conversation_id"], False)
++    try:
++        await database.add_chat_message(
++            pool, shop_domain, ticket["conversation_id"], "system",
++            "The support team has handed this chat back to the AI assistant.",
++        )
++    except LookupError:
++        pass
++    await _audit_if_founder(request, auth, "release_takeover", shop_domain, {"ticket_id": ticket_id})
++    return _json({"ok": True, "human_takeover": False})
++
++
++@app.post("/merchant/{shop_domain}/faq/append")
++async def merchant_faq_append(
++    request: Request,
++    shop_domain: str,
++    body: FaqAppendBody,
++    auth: MerchantAuth = Depends(merchant_auth),
++) -> JSONResponse:
++    """'Save as FAQ': append one Q/A line so the AI can reuse a human answer."""
++    _require_csrf_header(request, auth)
++    question = " ".join(_clean_chat_text(body.question, 500).split())
++    answer = " ".join(_clean_chat_text(body.answer, 2000).split())
++    if not question or not answer:
++        raise HTTPException(status_code=422, detail="Question and answer are both required")
++    line = f"Q: {question} / A: {answer}"
++    if line in str(auth.tenant.get("faq_markdown") or ""):
++        return _json({"ok": True, "duplicate": True})
++    if not await database.append_faq_entry(request.app.state.db_pool, shop_domain, f"\n{line}\n"):
++        raise HTTPException(status_code=422, detail="The FAQ is full (50,000 characters). Trim it in Store settings.")
++    return _json({"ok": True, "duplicate": False})
++
++
+ class MerchantSettings(BaseModel):
+     model_config = ConfigDict(extra="forbid")
+     brand_name: str | None = Field(default=None, max_length=120)

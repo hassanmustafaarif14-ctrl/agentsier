@@ -1,0 +1,7 @@
+{
+  "name": "agentsier-widget-tests",
+  "private": true,
+  "description": "Browser-side tests for widget.js (run: npm install && npm test). Not needed to run the backend.",
+  "scripts": { "test": "node --test tests_js/*.test.js" },
+  "devDependencies": { "jsdom": "^26.0.0" }
+}

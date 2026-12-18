@@ -1,0 +1,9 @@
+.env
+node_modules/
+__pycache__/
+.pytest_cache/
+
+shopify-app/**/node_modules/
+shopify-app/**/.env
+shopify-app/**/.shopify/
+shopify-app/**/.shopify-cli-*

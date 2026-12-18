@@ -1,0 +1,28 @@
+# Agentsier: Shopify AI support and sales assistant
+
+Multi-tenant SaaS: FastAPI + LangGraph + Postgres + Gemini, Shopify Admin GraphQL 2026-10, Shopify App Proxy.
+Read `HANDOFF.md` (the handoff document) first for status, decisions and what is left.
+
+## Layout
+- `main.py`: FastAPI app (OAuth, App Proxy chat, webhooks, merchant dashboard, super-admin, demo pages)
+- `agent_graph.py`: LangGraph router and specialist agents (order, sales, policy, escalation)
+- `shopify_tools.py`: the six agent tools, Shopify GraphQL client, alerts
+- `database.py`: Postgres layer, migrations, encryption, metering, retention, handoff messages
+- `widget.js`: storefront chat widget (Shadow DOM)
+- `extensions/agentsier-chat/`: Shopify theme app extension (one-click widget install)
+- `test_agent.py`: pytest suite (85 tests, all passing, but only against fakes, never real Postgres or Gemini)
+- `HANDOFF.md`: status, decisions, what is left
+- `tests_js/`: widget tests (jsdom); `Dockerfile`, `railway.json`, `shopify.app.toml.example`: deployment
+- `THEME_EXTENSION_SETUP.md`, `shopify.app.network-access.toml`: extension deployment
+- `requirements.txt`, `.env.example`: dependencies and environment variables
+
+## Run
+    pip install -r requirements.txt
+    cp .env.example .env   # fill it in
+    uvicorn main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips="*"
+
+## Test
+    pytest -q test_agent.py          # backend
+    npm install && npm test         # widget (needs Node 20+)
+
+Keep `extensions/agentsier-chat/assets/agentsier-widget.js` identical to `widget.js` (a test checks it).

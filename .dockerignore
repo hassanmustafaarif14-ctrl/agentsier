@@ -1,0 +1,10 @@
+.env
+.git
+node_modules
+tests_js
+test_agent.py
+extensions
+__pycache__
+*.pyc
+.pytest_cache
+*.diff

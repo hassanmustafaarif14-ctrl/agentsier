@@ -1,0 +1,61 @@
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "e9dde8d2b79105b0ccd53eae8f427f3c"
+name = "Agentsier Support AI"
+application_url = "https://api-production-bba37d51.up.railway.app"
+embedded = false
+
+[build]
+include_config_on_deploy = true
+automatically_update_urls_on_dev = true
+
+[webhooks]
+api_version = "2026-10"
+
+[access.admin]
+direct_api_mode = "online"
+embedded_app_direct_api_access = true
+
+[access_scopes]
+# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "write_app_proxy,read_customers,read_orders,write_orders,read_products"
+optional_scopes = [ ]
+use_legacy_install_flow = false
+
+[auth]
+redirect_urls = [
+  "https://api-production-bba37d51.up.railway.app/shopify/callback"
+]
+
+[metaobjects.app.faq]
+name = "FAQ"
+
+[metaobjects.app.faq.fields.question]
+name = "Question"
+type = "single_line_text_field"
+required = true
+
+[metaobjects.app.faq.fields.answer]
+name = "Answer"
+type = "multi_line_text_field"
+required = true
+
+[metaobjects.app.faq.fields.show_on_faq_page]
+name = "Show on FAQ page"
+type = "boolean"
+
+[product.metafields.app.faq]
+name = "FAQ"
+description = "FAQ for this product"
+type = "metaobject_reference<$app:faq>"
+
+  [product.metafields.app.faq.access]
+  admin = "merchant_read_write"
+
+[sidekick]
+extensions_summary = "Read FAQ entries stored in the app"
+
+[app_proxy]
+url = "https://api-production-bba37d51.up.railway.app/apps/ai-support"
+subpath = "ai-support"
+prefix = "apps"

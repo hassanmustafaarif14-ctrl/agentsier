@@ -1,0 +1,29 @@
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "e9dde8d2b79105b0ccd53eae8f427f3c"
+application_url = "https://api-production-bba37d51.up.railway.app"
+embedded = false
+name = "Agentsier Support AI"
+
+[webhooks]
+api_version = "2026-10"
+
+[access_scopes]
+# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "write_app_proxy,read_customers,read_orders,write_orders,read_products"
+optional_scopes = [ ]
+use_legacy_install_flow = false
+
+[auth]
+redirect_urls = [
+  "https://api-production-bba37d51.up.railway.app/shopify/callback"
+]
+
+[app_proxy]
+url = "https://api-production-bba37d51.up.railway.app/apps/ai-support"
+subpath = "ai-support"
+prefix = "apps"
+
+[network_access]
+allowed_sources = ["https://api-production-bba37d51.up.railway.app"]
+

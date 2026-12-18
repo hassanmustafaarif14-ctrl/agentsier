@@ -1,0 +1,38 @@
+# TEMPLATE, not verified against a live app. Merge the relevant sections into your own shopify.app.toml
+# and check them with `shopify app deploy` before relying on them. Replace the placeholders.
+#
+# Why this exists: the backend already serves the three mandatory privacy (GDPR) webhooks, but Shopify
+# only calls them if the app configuration declares them. The code registers app/uninstalled by itself.
+
+client_id = "YOUR_CLIENT_ID"
+name = "Agentsier"
+application_url = "https://YOUR-RAILWAY-DOMAIN"
+embedded = false
+
+[access_scopes]
+# Must match OAUTH_SCOPES in main.py. Add read_all_orders only if shoppers need orders older than ~60 days.
+scopes = "read_orders,write_orders,read_products,write_app_proxy"
+use_legacy_install_flow = true  # the backend runs its own OAuth at /shopify/install
+
+[auth]
+redirect_urls = ["https://YOUR-RAILWAY-DOMAIN/shopify/callback"]
+
+[webhooks]
+api_version = "2026-10"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = ["customers/data_request"]
+  uri = "/webhooks/customers-data-request"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = ["customers/redact"]
+  uri = "/webhooks/customers-redact"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = ["shop/redact"]
+  uri = "/webhooks/shop-redact"
+
+[app_proxy]
+url = "https://YOUR-RAILWAY-DOMAIN"
+subpath = "ai-support"
+prefix = "apps"

@@ -1,0 +1,12 @@
+# Add this section to your shopify.app.toml (do not replace the rest of that file).
+#
+# Required from December 8, 2026 for apps that use an app proxy or a theme app extension and are
+# installed on stores outside your own organisation. Agentsier's widget is served by Shopify from
+# the extension's assets folder, and chat requests go to the store's own /apps/ai-support path
+# (the app proxy), so there are no external servers to declare.
+[network_access]
+allowed_sources = []
+
+# Only if some store still loads the widget from your server with a pasted <script> tag, use this
+# instead of the empty list:
+# allowed_sources = ["https://api-production-bba37d51.up.railway.app"]

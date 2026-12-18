@@ -1,0 +1,58 @@
+{%- comment -%}
+  Agentsier AI chat: app embed (loads on every storefront page when switched on).
+
+  The widget file ships in this extension's assets folder, so Shopify serves it from its own CDN
+  and no external server has to be declared. Chat requests go to the relative path
+  /apps/ai-support, which Shopify's App Proxy signs and forwards to the Agentsier backend.
+{%- endcomment -%}
+{%- liquid
+  assign assistant_name = block.settings.brand_name | strip
+  if assistant_name == blank
+    assign assistant_name = shop.name
+  endif
+  assign accent = block.settings.accent_color | color_to_hex
+-%}
+<script
+  src="{{ 'agentsier-widget.js' | asset_url }}"
+  data-shop="{{ shop.permanent_domain | escape }}"
+  data-brand="{{ assistant_name | escape }}"
+  data-color="{{ accent | escape }}"
+  data-proactive="{{ block.settings.proactive }}"
+  defer
+></script>
+
+{% schema %}
+{
+  "name": "Agentsier AI chat",
+  "target": "body",
+  "settings": [
+    {
+      "type": "header",
+      "content": "Appearance"
+    },
+    {
+      "type": "text",
+      "id": "brand_name",
+      "label": "Assistant name",
+      "info": "Shown in the chat header. Leave empty to use your store name."
+    },
+    {
+      "type": "color",
+      "id": "accent_color",
+      "label": "Accent color",
+      "default": "#111827"
+    },
+    {
+      "type": "header",
+      "content": "Behaviour"
+    },
+    {
+      "type": "checkbox",
+      "id": "proactive",
+      "label": "Show a friendly nudge after 25 seconds",
+      "info": "One gentle prompt per visit on product, cart and other pages.",
+      "default": false
+    }
+  ]
+}
+{% endschema %}
