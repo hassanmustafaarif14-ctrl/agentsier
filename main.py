@@ -584,6 +584,11 @@ QUOTA_REPLY = (
 )
 
 
+def _demo_base() -> str:
+    """Base for prospect demo links: DEMO_BASE_URL (e.g. https://agentsier.com) or APP_URL."""
+    return (os.environ.get("DEMO_BASE_URL") or os.environ.get("APP_URL", "")).rstrip("/")
+
+
 def _client_ip(request: Request, *, first: bool = False) -> str:
     """first=True trusts the first X-Forwarded-For entry (Shopify-signed proxy traffic only)."""
     forwarded = request.headers.get("x-forwarded-for", "")
@@ -2311,7 +2316,7 @@ async def sa_create_demo(body: DemoBody, request: Request, actor: str = Depends(
     tenant = await database.create_demo_tenant(
         pool, scraped["brand"], scraped["origin"], scraped["catalog"], scraped["faq"]
     )
-    link = f"{os.environ.get('APP_URL', '').rstrip('/')}/demo/{tenant['demo_slug']}"
+    link = f"{_demo_base()}/demo/{tenant['demo_slug']}"
     await database.audit_log(
         pool, actor, "create_demo", tenant["shop_domain"], {"source": scraped["origin"]}, _client_ip(request)
     )
@@ -2527,7 +2532,7 @@ def _render_sa_row(t: dict[str, Any]) -> str:
 
 def _render_demo_row(t: dict[str, Any]) -> str:
     esc = html.escape
-    link = f"{os.environ.get('APP_URL', '').rstrip('/')}/demo/{t.get('demo_slug') or t.get('demo_token')}"
+    link = f"{_demo_base()}/demo/{t.get('demo_slug') or t.get('demo_token')}"
     return (
         "<tr class='align-top'>"
         f"<td class='px-4 py-3'><div class='font-medium'>{esc(str(t.get('brand_name') or ''))}</div>"
