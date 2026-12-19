@@ -2654,11 +2654,8 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;p
 .tab:hover{border-color:#1f2937}
 .tab[aria-pressed="true"]{background:var(--brand);border-color:var(--brand);color:#fff}
 .cta{background:var(--brand)}
-.getit{flex:none;width:100%;max-width:760px;margin-top:.75rem;display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;background:#1f2937;color:#fff;border-radius:14px;padding:.8rem 1rem}
-.getit p{margin:0;font-size:.92rem;line-height:1.4}.getit p strong{font-weight:600}
-.getit .btns{display:flex;gap:.5rem;flex-wrap:wrap}
-.getit a{text-decoration:none;font-size:.85rem;font-weight:600;padding:.55rem .95rem;border-radius:8px;white-space:nowrap}
-.getit .primary{background:#fff;color:#1f2937}.getit .ghost{border:1px solid rgba(255,255,255,.5);color:#fff}
+.ctas{flex:none;display:flex;gap:.5rem;align-items:center}
+.cta.ghost{background:#fff;color:var(--ink);border:1px solid var(--line)}
 .by{color:var(--muted)}.by a{color:inherit}
 .reset{border:0;background:none;color:var(--muted);font:inherit;padding:0;cursor:pointer;text-decoration:underline}
 #chat{flex:1;min-height:0}
@@ -2669,7 +2666,8 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;p
  .pill{display:none}
  .name{letter-spacing:.1em}
  .tabs{justify-content:flex-start;padding:.7rem 1rem}
- .getit{margin:0;border-radius:0}
+ .cta.ghost{display:none}
+ .cta{padding:.5rem .75rem;font-size:.8rem}
 }
 </style></head><body>
 <header class="bar"><div class="id"><span class="mark">__INITIAL____LOGO__</span><span class="name">__BRAND__</span><span class="pill">AI Concierge &middot; Demo</span></div>__CTA__</header>
@@ -2684,7 +2682,6 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;p
 <div id="chat"></div>
 <p class="caption">Preview built from __HOST__&rsquo;s public catalog and policies &middot; Order actions are simulated &middot; __EXPIRES__ &middot; <button type="button" class="reset" id="reset">Reset demo</button> &middot; <span class="by">Powered by <a href="https://agentsier.com" target="_blank" rel="noopener">Agentsier</a></span></p>
 </section>
-__GETIT__
 </main>
 <script src="/widget.js" data-shop="__SHOP__" data-brand="__BRAND_ATTR__" data-color="__ACCENT__" data-endpoint="/demo/__TOKEN__/chat" data-demo="true" data-mount="#chat" data-headerless="true" data-seed="__SEED__" defer></script>
 <script>
@@ -2787,15 +2784,10 @@ async def demo_page(token: str, request: Request) -> HTMLResponse:
         "mailto:sales@agentsier.com?subject=" + quote(f"Install Agentsier on {brand or host}")
     )
     cta_html = (
-        f"<a class='cta' href='{esc(book_url, quote=True)}' target='_blank' rel='noopener'>Get this for your store</a>"
-        if book_url else ""
-    )
-    getit_html = (
-        "<aside class='getit' aria-label='Get this on your store'>"
-        f"<p><strong>Like it?</strong> Get this on {esc(host or brand)}, free for 14 days.</p><div class='btns'>"
-        + (f"<a class='primary' href='{esc(book_url, quote=True)}' target='_blank' rel='noopener'>Book a 15-min call</a>" if book_url else "")
-        + (f"<a class='ghost' href='{esc(install_url, quote=True)}' target='_blank' rel='noopener'>Install now</a>" if install_url else "")
-        + "</div></aside>"
+        "<div class='ctas'>"
+        + (f"<a class='cta ghost' href='{esc(book_url, quote=True)}' target='_blank' rel='noopener'>Book a 15-min call</a>" if book_url else "")
+        + (f"<a class='cta' href='{esc(install_url, quote=True)}' target='_blank' rel='noopener'>Get this for your store</a>" if install_url else "")
+        + "</div>"
     )
     logo = str(catalog.get("logo_url") or "")
     logo = logo if logo.startswith("https://") else ""
@@ -2822,7 +2814,6 @@ async def demo_page(token: str, request: Request) -> HTMLResponse:
         .replace("__HOST__", esc(host))
         .replace("__EXPIRES__", esc(_demo_expiry_text(tenant)))
         .replace("__CTA__", cta_html)
-        .replace("__GETIT__", getit_html)
         .replace("__CANCEL_TAB__", cancel_tab)
         .replace("__CANCEL_ASK__", esc(cancel_ask, quote=True))
         .replace("__SEED__", esc(json.dumps(seed), quote=True))
