@@ -2652,7 +2652,14 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;p
 .tab{flex:none;display:inline-flex;align-items:center;gap:.45rem;white-space:nowrap;border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:999px;font:inherit;font-size:.84rem;padding:.45rem .9rem;cursor:pointer}
 .tab svg{flex:none}
 .tab:hover{border-color:#1f2937}
-.tab[aria-pressed="true"]{background:#1f2937;border-color:#1f2937;color:#fff}
+.tab[aria-pressed="true"]{background:var(--brand);border-color:var(--brand);color:#fff}
+.cta{background:var(--brand)}
+.getit{flex:none;width:100%;max-width:760px;margin-top:.75rem;display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;background:#1f2937;color:#fff;border-radius:14px;padding:.8rem 1rem}
+.getit p{margin:0;font-size:.92rem;line-height:1.4}.getit p strong{font-weight:600}
+.getit .btns{display:flex;gap:.5rem;flex-wrap:wrap}
+.getit a{text-decoration:none;font-size:.85rem;font-weight:600;padding:.55rem .95rem;border-radius:8px;white-space:nowrap}
+.getit .primary{background:#fff;color:#1f2937}.getit .ghost{border:1px solid rgba(255,255,255,.5);color:#fff}
+.by{color:var(--muted)}.by a{color:inherit}
 .reset{border:0;background:none;color:var(--muted);font:inherit;padding:0;cursor:pointer;text-decoration:underline}
 #chat{flex:1;min-height:0}
 .caption{flex:none;margin:0;text-align:center;color:var(--muted);font-size:12px;line-height:1.5;padding:.35rem 1rem .85rem}
@@ -2662,6 +2669,7 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;p
  .pill{display:none}
  .name{letter-spacing:.1em}
  .tabs{justify-content:flex-start;padding:.7rem 1rem}
+ .getit{margin:0;border-radius:0}
 }
 </style></head><body>
 <header class="bar"><div class="id"><span class="mark">__INITIAL____LOGO__</span><span class="name">__BRAND__</span><span class="pill">AI Concierge &middot; Demo</span></div>__CTA__</header>
@@ -2671,11 +2679,12 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;p
 <button type="button" class="tab" aria-pressed="false" data-ask="I'm looking for something popular. What would you suggest?"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Find a product</button>
 <button type="button" class="tab" aria-pressed="false" data-ask="Hi, where is my order #1001?"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/></svg>Track an order</button>
 <button type="button" class="tab" aria-pressed="false" data-ask="__CANCEL_ASK__"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>__CANCEL_TAB__</button>
-<button type="button" class="tab" aria-pressed="false" data-ask="Can I still cancel order #1003?"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7z"/><circle cx="7" cy="18" r="1.5"/><circle cx="17" cy="18" r="1.5"/></svg>Shipped order</button>
+<button type="button" class="tab" aria-pressed="false" data-ask="Can I still cancel order #1003?"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7z"/><circle cx="7" cy="18" r="1.5"/><circle cx="17" cy="18" r="1.5"/></svg>Already delivered</button>
 </div>
 <div id="chat"></div>
-<p class="caption">Preview built from __HOST__&rsquo;s public catalog and policies &middot; Order actions are simulated &middot; __EXPIRES__ &middot; <button type="button" class="reset" id="reset">Reset demo</button></p>
+<p class="caption">Preview built from __HOST__&rsquo;s public catalog and policies &middot; Order actions are simulated &middot; __EXPIRES__ &middot; <button type="button" class="reset" id="reset">Reset demo</button> &middot; <span class="by">Powered by <a href="https://agentsier.com" target="_blank" rel="noopener">Agentsier</a></span></p>
 </section>
+__GETIT__
 </main>
 <script src="/widget.js" data-shop="__SHOP__" data-brand="__BRAND_ATTR__" data-color="__ACCENT__" data-endpoint="/demo/__TOKEN__/chat" data-demo="true" data-mount="#chat" data-headerless="true" data-seed="__SEED__" defer></script>
 <script>
@@ -2694,8 +2703,12 @@ document.addEventListener('click', function (e) {
 
 
 def _demo_seed(brand: str, products: list[dict[str, Any]], host: str, currency: str) -> list[dict[str, Any]]:
-    """One finished example exchange built from a real product of the store (never invented figures)."""
+    """One finished example exchange built from up to three real products of the store (never invented figures)."""
+    cards: list[dict[str, Any]] = []
+    first: tuple[str, str] | None = None
     for node in products:
+        if len(cards) >= 3:
+            break
         variants = [
             (edge.get("node") or {})
             for edge in ((node.get("variants") or {}).get("edges")) or []
@@ -2708,24 +2721,29 @@ def _demo_seed(brand: str, products: list[dict[str, Any]], host: str, currency: 
         if not (match and image and title and price):
             continue
         variant_id = match.group(1)
-        card = {
+        cards.append({
             "title": title, "image": image,
             "variants": [{
                 "id": variant_id, "title": "Standard", "price": price,
                 "url": f"https://{host}/{CHECKOUT_PATH}/{variant_id}:1",
                 "add_url": f"https://{host}/cart/add?id={variant_id}&quantity=1",
             }],
-        }
-        return [
-            {"role": "user", "text": "What would you recommend from your best sellers?"},
-            {
-                "role": "bot",
-                "text": f"Happy to help! A popular choice at {brand} is {title}, priced at {price}. "
-                "Want me to check sizes, or tell you about delivery and returns?",
-                "products": [card],
-            },
-        ]
-    return []
+        })
+        if first is None:
+            first = (title, price)
+    if not cards or first is None:
+        return []
+    title, price = first
+    more = " Here are a few more favourites too." if len(cards) > 1 else ""
+    return [
+        {"role": "user", "text": "What would you recommend from your best sellers?"},
+        {
+            "role": "bot",
+            "text": f"Happy to help! A popular choice at {brand} is {title}, priced at {price}.{more} "
+            "Want me to check sizes, or tell you about delivery and returns?",
+            "products": cards,
+        },
+    ]
 
 
 def _demo_expiry_text(tenant: dict[str, Any]) -> str:
@@ -2760,10 +2778,24 @@ async def demo_page(token: str, request: Request) -> HTMLResponse:
         "Can I cancel order #1002? I ordered Cash on Delivery." if cod
         else "Can I cancel order #1002? I changed my mind."
     )
-    cta_url = os.environ.get("DEMO_CTA_URL", "").strip()
+    def _safe(url: str) -> str:
+        url = url.strip()
+        return url if url.startswith(("https://", "mailto:")) else ""
+
+    book_url = _safe(os.environ.get("DEMO_BOOK_URL", "") or "https://agentsier.com/book-demo")
+    install_url = _safe(os.environ.get("DEMO_CTA_URL", "")) or _safe(
+        "mailto:sales@agentsier.com?subject=" + quote(f"Install Agentsier on {brand or host}")
+    )
     cta_html = (
-        f"<a class='cta' href='{esc(cta_url, quote=True)}' target='_blank' rel='noopener'>Add to Shopify</a>"
-        if cta_url.startswith(("https://", "mailto:")) else ""
+        f"<a class='cta' href='{esc(book_url, quote=True)}' target='_blank' rel='noopener'>Get this for your store</a>"
+        if book_url else ""
+    )
+    getit_html = (
+        "<aside class='getit' aria-label='Get this on your store'>"
+        f"<p><strong>Like it?</strong> Get this on {esc(host or brand)}, free for 14 days.</p><div class='btns'>"
+        + (f"<a class='primary' href='{esc(book_url, quote=True)}' target='_blank' rel='noopener'>Book a 15-min call</a>" if book_url else "")
+        + (f"<a class='ghost' href='{esc(install_url, quote=True)}' target='_blank' rel='noopener'>Install now</a>" if install_url else "")
+        + "</div></aside>"
     )
     logo = str(catalog.get("logo_url") or "")
     logo = logo if logo.startswith("https://") else ""
@@ -2790,6 +2822,7 @@ async def demo_page(token: str, request: Request) -> HTMLResponse:
         .replace("__HOST__", esc(host))
         .replace("__EXPIRES__", esc(_demo_expiry_text(tenant)))
         .replace("__CTA__", cta_html)
+        .replace("__GETIT__", getit_html)
         .replace("__CANCEL_TAB__", cancel_tab)
         .replace("__CANCEL_ASK__", esc(cancel_ask, quote=True))
         .replace("__SEED__", esc(json.dumps(seed), quote=True))
