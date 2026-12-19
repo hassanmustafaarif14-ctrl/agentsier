@@ -16,17 +16,17 @@ import weakref
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from langchain_core.messages import AIMessage, HumanMessage
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 
 try:  # token metering (langchain-core >= 0.3.49)
     from langchain_core.callbacks import UsageMetadataCallbackHandler
@@ -37,6 +37,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
 import database
+import social_meta
 from agent_graph import build_agent_graph
 from shopify_tools import (
     _BACKGROUND_TASKS,
@@ -606,6 +607,133 @@ def _sum_usage(handler: Any) -> tuple[int, int]:
     return total_in, total_out
 
 
+@dataclass
+class TurnResult:
+    """Outcome of one agent turn, independent of the channel (widget, Instagram, Messenger)."""
+
+    reply: str = ""
+    products: list[dict[str, Any]] = field(default_factory=list)
+    requires_confirmation: bool = False
+    confirm_labels: dict[str, str] | None = None
+    human_takeover: bool = False
+    quota_exceeded: bool = False
+
+
+class AgentTurnError(Exception):
+    """The graph failed; the error is already logged and recorded in error_events."""
+
+
+async def run_agent_turn(
+    pool: Any,
+    graph: Any,
+    *,
+    tenant: dict[str, Any],
+    conversation_id: str,
+    message: str,
+    logged_in_customer_id: str | None,
+    client_key: str,
+    existing_conversation: bool,
+    new_conversation: bool,
+    message_id: str | None = None,
+    error_source: str = "chat",
+) -> TurnResult:
+    """One agent turn for an already verified conversation. Shared by the widget and social channels.
+
+    Order of checks: human takeover (existing conversations only), monthly quota, then the graph
+    (resuming a pending confirmation when there is one).
+    """
+    shop = tenant["shop_domain"]
+
+    # Human takeover: a merchant replied, so the AI stays silent. The shopper's message is stored for
+    # the merchant (and added to the history); no Gemini call and no AI quota is used.
+    if existing_conversation and await database.is_human_takeover(pool, shop, conversation_id):
+        text = _clean_chat_text(message, 2000)
+        if text:
+            try:
+                await database.add_chat_message(pool, shop, conversation_id, "shopper", text)
+            except LookupError:
+                pass
+            await _sync_checkpoint(graph, shop, conversation_id, HumanMessage(content=text))
+        return TurnResult(human_takeover=True)
+
+    # Quota gate: one atomic counter per tenant per month (no Gemini call when exhausted).
+    if not await database.reserve_message(pool, shop, tenant.get("monthly_message_quota")):
+        return TurnResult(reply=QUOTA_REPLY, quota_exceeded=True)
+    if new_conversation:
+        await database.bump_usage(pool, shop, conversations=1)
+
+    thread_id = f"{shop}:{conversation_id}"
+    usage = UsageMetadataCallbackHandler() if UsageMetadataCallbackHandler else None
+    config = {
+        "configurable": {
+            "thread_id": thread_id,
+            "db_pool": pool,
+            "client_key": client_key,
+        },
+        "callbacks": [usage] if usage is not None else [],
+    }
+    human = HumanMessage(content=message, id=message_id) if message_id else HumanMessage(content=message)
+
+    try:
+        async with _lock_for(thread_id):
+            snapshot = await graph.aget_state(config)
+            pending = [i for task in snapshot.tasks for i in getattr(task, "interrupts", ())]
+            new_input = {
+                "messages": [human],
+                "shop_domain": shop,
+                "conversation_id": conversation_id,
+                "logged_in_customer_id": logged_in_customer_id,
+                "brand_name": tenant["brand_name"],
+                "brand_tone": tenant["brand_tone"],
+            }
+            if pending:
+                decision = _confirmation_decision(message)
+                approved = decision is True
+                resume: Any = (
+                    approved
+                    if len(pending) == 1
+                    else {intr.id: approved for intr in pending}
+                )
+                result = await graph.ainvoke(Command(resume=resume), config=config)
+                if decision is None and not result.get("__interrupt__"):
+                    # Neither yes nor no: the pending action was safely declined, and the
+                    # shopper's message is a new request that must still be answered.
+                    result = await graph.ainvoke(new_input, config=config)
+            else:
+                result = await graph.ainvoke(new_input, config=config)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Graph execution failed for %s", thread_id)
+        await database.record_error(pool, shop, error_source, type(exc).__name__, str(exc))
+        raise AgentTurnError(type(exc).__name__) from None
+    finally:
+        if usage is not None:
+            tokens_in, tokens_out = _sum_usage(usage)
+            await database.add_tokens(pool, shop, tokens_in, tokens_out)
+
+    interrupts = result.get("__interrupt__")
+    if interrupts:
+        prompts: list[str] = []
+        labels: dict[str, str] | None = None
+        for intr in interrupts:
+            value = getattr(intr, "value", intr)
+            if isinstance(value, dict):
+                prompts.append(str(value.get("message", "")))
+                if labels is None and value.get("yes_label"):
+                    labels = {"yes": str(value["yes_label"]), "no": str(value.get("no_label") or "No")}
+            else:
+                prompts.append(str(value))
+        return TurnResult(
+            reply="\n\n".join(p for p in prompts if p) or "Please confirm (yes/no).",
+            requires_confirmation=True,
+            confirm_labels=labels,
+        )
+
+    return TurnResult(
+        reply=_extract_reply(result.get("messages", [])),
+        products=_extract_products(result.get("messages", [])),
+    )
+
+
 async def _chat_core(
     request: Request,
     *,
@@ -634,16 +762,22 @@ async def _chat_core(
     except PermissionError:
         raise HTTPException(status_code=403, detail="Invalid conversation session") from None
 
-    # Human takeover: a merchant replied, so the AI stays silent. The shopper's message is stored for
-    # the merchant (and added to the history); no Gemini call and no AI quota is used.
-    if body.conversation_id is not None and await database.is_human_takeover(pool, shop, conversation_id):
-        text = _clean_chat_text(body.message, 2000)
-        if text:
-            try:
-                await database.add_chat_message(pool, shop, conversation_id, "shopper", text)
-            except LookupError:
-                pass
-            await _sync_checkpoint(graph, shop, conversation_id, HumanMessage(content=text))
+    try:
+        turn = await run_agent_turn(
+            pool,
+            graph,
+            tenant=tenant,
+            conversation_id=conversation_id,
+            message=body.message,
+            logged_in_customer_id=logged_in_customer_id,
+            client_key=database.keyed_hash(client_ip, "lookup-ip"),
+            existing_conversation=body.conversation_id is not None,
+            new_conversation=body.conversation_id is None,
+        )
+    except AgentTurnError:
+        raise HTTPException(status_code=500, detail="Internal error") from None
+
+    if turn.human_takeover:
         return JSONResponse(
             {
                 "conversation_id": conversation_id,
@@ -655,9 +789,7 @@ async def _chat_core(
                 "status": TAKEOVER_STATUS,
             }
         )
-
-    # Quota gate: one atomic counter per tenant per month (no Gemini call when exhausted).
-    if not await database.reserve_message(pool, shop, tenant.get("monthly_message_quota")):
+    if turn.quota_exceeded:
         return JSONResponse(
             {
                 "conversation_id": conversation_id,
@@ -668,84 +800,22 @@ async def _chat_core(
                 "quota_exceeded": True,
             }
         )
-    if body.conversation_id is None:
-        await database.bump_usage(pool, shop, conversations=1)
-
-    thread_id = f"{shop}:{conversation_id}"
-    usage = UsageMetadataCallbackHandler() if UsageMetadataCallbackHandler else None
-    config = {
-        "configurable": {
-            "thread_id": thread_id,
-            "db_pool": pool,
-            "client_key": database.keyed_hash(client_ip, "lookup-ip"),
-        },
-        "callbacks": [usage] if usage is not None else [],
-    }
-
-    try:
-        async with _lock_for(thread_id):
-            snapshot = await graph.aget_state(config)
-            pending = [i for task in snapshot.tasks for i in getattr(task, "interrupts", ())]
-            new_input = {
-                "messages": [HumanMessage(content=body.message)],
-                "shop_domain": shop,
-                "conversation_id": conversation_id,
-                "logged_in_customer_id": logged_in_customer_id,
-                "brand_name": tenant["brand_name"],
-                "brand_tone": tenant["brand_tone"],
-            }
-            if pending:
-                decision = _confirmation_decision(body.message)
-                approved = decision is True
-                resume: Any = (
-                    approved
-                    if len(pending) == 1
-                    else {intr.id: approved for intr in pending}
-                )
-                result = await graph.ainvoke(Command(resume=resume), config=config)
-                if decision is None and not result.get("__interrupt__"):
-                    # Neither yes nor no: the pending action was safely declined, and the
-                    # shopper's message is a new request that must still be answered.
-                    result = await graph.ainvoke(new_input, config=config)
-            else:
-                result = await graph.ainvoke(new_input, config=config)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Graph execution failed for %s", thread_id)
-        await database.record_error(pool, shop, "chat", type(exc).__name__, str(exc))
-        raise HTTPException(status_code=500, detail="Internal error") from None
-    finally:
-        if usage is not None:
-            tokens_in, tokens_out = _sum_usage(usage)
-            await database.add_tokens(pool, shop, tokens_in, tokens_out)
-
-    interrupts = result.get("__interrupt__")
-    if interrupts:
-        prompts: list[str] = []
-        labels: dict[str, str] | None = None
-        for intr in interrupts:
-            value = getattr(intr, "value", intr)
-            if isinstance(value, dict):
-                prompts.append(str(value.get("message", "")))
-                if labels is None and value.get("yes_label"):
-                    labels = {"yes": str(value["yes_label"]), "no": str(value.get("no_label") or "No")}
-            else:
-                prompts.append(str(value))
+    if turn.requires_confirmation:
         return JSONResponse(
             {
                 "conversation_id": conversation_id,
                 "session_secret": session_secret,
-                "reply": "\n\n".join(p for p in prompts if p) or "Please confirm (yes/no).",
+                "reply": turn.reply,
                 "requires_confirmation": True,
-                "confirm_labels": labels,
+                "confirm_labels": turn.confirm_labels,
             }
         )
-
     return JSONResponse(
         {
             "conversation_id": conversation_id,
             "session_secret": session_secret,
-            "reply": _extract_reply(result.get("messages", [])),
-            "products": _extract_products(result.get("messages", [])),
+            "reply": turn.reply,
+            "products": turn.products,
             "requires_confirmation": False,
         }
     )
@@ -921,6 +991,7 @@ async def webhook_shop_redact(
     return Response(status_code=200)
 
 
+
 # --------------------------------------------------------------------------
 # Tenant admin
 # --------------------------------------------------------------------------
@@ -997,7 +1068,8 @@ async def _clean_tenant_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalise tenant settings. Shared by the admin API and the dashboard."""
     cleaned: dict[str, Any] = {}
     for key, value in fields.items():
-        if key in ("allow_auto_cancel", "is_active", "retention_offer_enabled"):
+        if key in ("allow_auto_cancel", "is_active", "retention_offer_enabled", "social_ai_enabled",
+                   "comment_dm_enabled"):
             if not isinstance(value, bool):
                 raise _invalid(f"{key} must be true or false")
             cleaned[key] = value
@@ -1052,6 +1124,13 @@ async def _clean_tenant_fields(fields: dict[str, Any]) -> dict[str, Any]:
             if not OFFER_CODE_RE.match(text):
                 raise _invalid("Discount code may only contain letters, numbers, - and _")
             cleaned[key] = text or None
+        elif key == "comment_dm_keywords":
+            words = [w.strip().lower() for w in text.split(",") if w.strip()]
+            if len(words) > 40 or any(len(w) > 40 for w in words):
+                raise _invalid("Use up to 40 short keywords separated by commas")
+            cleaned[key] = ", ".join(words) or None
+        elif key == "comment_dm_message":
+            cleaned[key] = " ".join(text.split())[:640] or None
         elif key == "plan_tier":
             if text not in PLAN_TIERS:
                 raise _invalid(f"plan_tier must be one of {', '.join(PLAN_TIERS)}")
@@ -1206,6 +1285,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   </header>
 
   __BANNER__
+  __SOCIAL__
 
   <section class="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-3">__CARDS__</section>
 
@@ -1314,6 +1394,7 @@ DASHBOARD_HTML = r"""<!doctype html>
           <label class="mt-2 block"><span class="text-xs text-slate-600">Discount code (optional)</span>
             <input x-model="form.retention_offer_code" maxlength="40" class="mt-1 w-full rounded-lg border px-3 py-2" placeholder="KEEP10"></label>
         </div>
+        __SOCIAL_SETTINGS__
         <label class="block"><span class="font-medium">FAQ &amp; policies (Markdown)</span>
           <textarea x-model="form.faq_markdown" rows="10" class="mt-1 w-full rounded-lg border px-3 py-2 font-mono text-xs"></textarea></label>
         <p x-show="saveMsg" :class="saveFailed ? 'text-red-600' : 'text-green-700'" class="font-medium" x-text="saveMsg"></p>
@@ -1388,7 +1469,10 @@ function dashboard() {
         this.messages.push({ role: 'merchant', text: data.message.body });
         if (this.chatMeta) this.chatMeta.human_takeover = true;
         this.replyText = '';
-        this.replyNote = data.email === 'queued' ? 'Sent. The shopper was also emailed.' : 'Sent.';
+        this.replyNote = data.delivery ? (data.delivery === 'sent_human_agent'
+            ? 'Sent to the customer (as a human-agent reply, outside the 24-hour window).'
+            : 'Sent to the customer on ' + (data.channel === 'instagram' ? 'Instagram.' : 'Messenger.'))
+          : (data.email === 'queued' ? 'Sent. The shopper was also emailed.' : 'Sent.');
         this.scrollChat();
       } catch (e) { this.replyErr = e.message || 'Could not send the reply.'; }
       this.replyBusy = false;
@@ -1435,6 +1519,15 @@ function dashboard() {
       }
       this.saving = false;
     },
+    async disconnectSocial(pageId, el) {
+      if (!confirm('Disconnect this account? The AI stops answering its Instagram/Messenger messages.')) return;
+      el.disabled = true;
+      try {
+        const res = await fetch(base + '/social/' + encodeURIComponent(pageId) + '/disconnect', { method: 'POST', headers });
+        if (!res.ok) throw new Error();
+        location.reload();
+      } catch (e) { el.disabled = false; alert('Could not disconnect this account. Please try again.'); }
+    },
     async rotate() {
       if (!confirm('Create a new dashboard link? The old link will stop working.')) return;
       const res = await fetch(base + '/rotate-token', { method: 'POST', headers });
@@ -1463,7 +1556,24 @@ def _settings_view(tenant: dict[str, Any]) -> dict[str, Any]:
         "retention_offer_enabled": bool(tenant.get("retention_offer_enabled")),
         "retention_offer_message": tenant.get("retention_offer_message") or "",
         "retention_offer_code": tenant.get("retention_offer_code") or "",
+        **(_social_settings_view(tenant) if social_meta.meta_enabled() else {}),
     }
+
+
+def _social_settings_view(tenant: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "social_ai_enabled": tenant.get("social_ai_enabled") is not False,
+        "comment_dm_enabled": bool(tenant.get("comment_dm_enabled")),
+        "comment_dm_keywords": tenant.get("comment_dm_keywords") or social_meta.DEFAULT_COMMENT_KEYWORDS,
+        "comment_dm_message": tenant.get("comment_dm_message") or "",
+    }
+
+
+def _channel_badge(channel: Any) -> str:
+    label = {"instagram": "Instagram DM", "messenger": "Messenger"}.get(str(channel or ""))
+    if not label:
+        return ""
+    return f"<div class='mt-1'><span class='rounded-full bg-pink-50 px-2 py-0.5 text-[11px] font-semibold text-pink-700'>{label}</span></div>"
 
 
 def _render_ticket_row(ticket: dict[str, Any]) -> str:
@@ -1505,7 +1615,7 @@ def _render_ticket_row(ticket: dict[str, Any]) -> str:
         "<tr class='align-top'>"
         f"<td class='px-4 py-3 font-mono text-xs'>#{ticket_id}</td>"
         f"<td class='whitespace-nowrap px-4 py-3 text-slate-500'>{esc(created)}</td>"
-        f"<td class='px-4 py-3'>{email_cell}</td>"
+        f"<td class='px-4 py-3'>{email_cell}{_channel_badge(ticket.get('channel'))}</td>"
         f"<td class='max-w-xs px-4 py-3' title='{esc(issue[:1000], quote=True)}'>{esc(short)}</td>"
         f"<td class='px-4 py-3'><span class='rounded-full px-2.5 py-0.5 text-xs font-semibold {badge_class}'>{badge_text}</span>{alert_note}</td>"
         "<td class='whitespace-nowrap px-4 py-3 space-x-2'>"
@@ -1525,7 +1635,65 @@ def _embed_button(shop: str) -> str:
     )
 
 
-def _render_dashboard(tenant: dict[str, Any], counts: dict[str, int], tickets: list[dict[str, Any]], status: str) -> str:
+SOCIAL_SETTINGS_HTML = """
+        <div class="rounded-lg border p-3">
+          <p class="font-medium">Instagram &amp; Messenger</p>
+          <label class="mt-2 flex items-center gap-2"><input type="checkbox" x-model="form.social_ai_enabled">
+            <span>Let the AI answer Instagram DMs and Messenger chats</span></label>
+          <label class="mt-2 flex items-center gap-2"><input type="checkbox" x-model="form.comment_dm_enabled">
+            <span>Comment-to-DM: when someone comments asking about price, size or a link, send them one private DM</span></label>
+          <label class="mt-2 block"><span class="text-xs text-slate-600">Comment keywords (comma separated)</span>
+            <input x-model="form.comment_dm_keywords" maxlength="500" class="mt-1 w-full rounded-lg border px-3 py-2"></label>
+          <label class="mt-2 block"><span class="text-xs text-slate-600">Private DM text (optional; a friendly default that says it is an AI assistant is used when empty)</span>
+            <textarea x-model="form.comment_dm_message" rows="2" maxlength="640" class="mt-1 w-full rounded-lg border px-3 py-2"></textarea></label>
+        </div>"""
+
+
+def _render_social_section(shop: str, accounts: list[dict[str, Any]]) -> str:
+    esc = html.escape
+    rows = ""
+    for account in accounts:
+        status = str(account.get("status") or "")
+        page_id = str(account.get("page_id") or "")
+        badge = {"active": "bg-green-100 text-green-800", "error": "bg-red-100 text-red-700"}.get(
+            status, "bg-slate-100 text-slate-600"
+        )
+        ig = f" · Instagram @{esc(str(account['ig_username']))}" if account.get("ig_username") else ""
+        note = (
+            f"<div class='text-xs text-amber-700'>{esc(str(account['last_error']))}</div>"
+            if account.get("last_error") else ""
+        )
+        action = (
+            f'<button type="button" data-id="{esc(page_id, quote=True)}" @click="disconnectSocial($el.dataset.id, $el)" '
+            "class='rounded-lg border px-2.5 py-1 text-xs font-semibold hover:bg-slate-100'>Disconnect</button>"
+            if status != "disconnected" else ""
+        )
+        rows += (
+            "<li class='flex flex-wrap items-center justify-between gap-2 py-2'>"
+            f"<div><span class='font-medium'>Facebook: {esc(str(account.get('page_name') or page_id))}</span>{ig}{note}</div>"
+            f"<div class='flex items-center gap-2'><span class='rounded-full px-2.5 py-0.5 text-xs font-semibold {badge}'>"
+            f"{esc(status)}</span>{action}</div></li>"
+        )
+    listing = f"<ul class='mt-2 divide-y text-sm'>{rows}</ul>" if rows else (
+        "<p class='mt-1 text-sm text-slate-500'>Connect your Facebook Page and the Instagram account linked to it. "
+        "The same AI then answers Instagram DMs and Messenger chats, and you can reply from this dashboard.</p>"
+    )
+    return (
+        "<section class='mt-4 rounded-xl border bg-white p-4 shadow-sm'>"
+        "<div class='flex flex-wrap items-center justify-between gap-2'><h2 class='font-semibold'>Instagram &amp; Facebook</h2>"
+        f"<a href='/merchant/{esc(shop, quote=True)}/social/connect' "
+        "class='rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-semibold text-white hover:bg-slate-700'>"
+        f"{'Connect more accounts' if rows else 'Connect Instagram &amp; Facebook'}</a></div>{listing}</section>"
+    )
+
+
+def _render_dashboard(
+    tenant: dict[str, Any],
+    counts: dict[str, int],
+    tickets: list[dict[str, Any]],
+    status: str,
+    social_accounts: list[dict[str, Any]] | None = None,
+) -> str:
     shop = tenant["shop_domain"]
     card = (
         "<div class='rounded-xl border bg-white p-5 shadow-sm'><p class='text-sm text-slate-500'>{label}</p>"
@@ -1560,6 +1728,8 @@ def _render_dashboard(tenant: dict[str, Any], counts: dict[str, int], tickets: l
         .replace("__SHOP__", html.escape(shop))
         .replace("__BRAND__", html.escape(str(tenant.get("brand_name") or shop)))
         .replace("__BANNER__", banner)
+        .replace("__SOCIAL__", _render_social_section(shop, social_accounts) if social_accounts is not None else "")
+        .replace("__SOCIAL_SETTINGS__", SOCIAL_SETTINGS_HTML if social_accounts is not None else "")
         .replace("__CARDS__", cards)
         .replace("__TABS__", tabs)
         .replace("__ROWS__", rows)
@@ -1583,7 +1753,12 @@ async def merchant_dashboard(
     pool = request.app.state.db_pool
     counts = await database.ticket_counts(pool, shop_domain)
     tickets = await database.list_tickets(pool, shop_domain, status)
-    return HTMLResponse(_render_dashboard(auth.tenant, counts, tickets, status), headers=NO_STORE_HEADERS)
+    social_accounts = (
+        await database.list_social_accounts(pool, shop_domain) if social_meta.meta_enabled() else None
+    )
+    return HTMLResponse(
+        _render_dashboard(auth.tenant, counts, tickets, status, social_accounts), headers=NO_STORE_HEADERS
+    )
 
 
 @app.post("/merchant/{shop_domain}/tickets/{ticket_id}/resolve")
@@ -1664,6 +1839,7 @@ async def merchant_transcript(
             "issue": ticket.get("issue"),
             "messages": messages,
             "human_takeover": human_takeover,
+            **({"channel": ticket["channel"]} if ticket.get("channel") in database.SOCIAL_CHANNELS else {}),
         }
     )
 
@@ -1741,6 +1917,13 @@ async def merchant_reply(
     if ticket is None:
         raise HTTPException(status_code=404, detail="Ticket not found")
     conversation_id = ticket["conversation_id"]
+    social = (
+        await database.get_social_conversation(pool, shop_domain, conversation_id)
+        if social_meta.meta_enabled() else None
+    )
+    delivery: str | None = None
+    if social is not None:
+        delivery = await _deliver_social_reply(pool, shop_domain, social, text)
     try:
         message = await database.add_chat_message(pool, shop_domain, conversation_id, "merchant", text)
     except LookupError:
@@ -1749,17 +1932,54 @@ async def merchant_reply(
     synced = await _sync_checkpoint(
         request.app.state.graph, shop_domain, conversation_id, AIMessage(content=f"{SUPPORT_PREFIX}{text}")
     )
-    email_status = _queue_reply_email(auth.tenant, ticket, text)
+    email_status = "skipped" if social is not None else _queue_reply_email(auth.tenant, ticket, text)
     await _audit_if_founder(request, auth, "send_reply", shop_domain, {"ticket_id": ticket_id})
-    return _json(
-        {
-            "ok": True,
-            "message": _chat_message_view(message),
-            "human_takeover": True,
-            "memory_synced": synced,
-            "email": email_status,
-        }
+    result = {
+        "ok": True,
+        "message": _chat_message_view(message),
+        "human_takeover": True,
+        "memory_synced": synced,
+        "email": email_status,
+    }
+    if delivery is not None:
+        result["channel"] = social["channel"]
+        result["delivery"] = delivery
+    return _json(result)
+
+
+async def _deliver_social_reply(pool: Any, shop: str, social: dict[str, Any], text: str) -> str:
+    """Send a merchant reply into an Instagram/Messenger thread, respecting Meta's windows.
+
+    < 24 h since the shopper's last message: normal response. 24 h to 7 days: HUMAN_AGENT tag
+    (a person is replying). Older: refused, because Meta would reject it.
+    """
+    window = social_meta.reply_window(social.get("last_inbound_at"))
+    if window == "closed":
+        raise HTTPException(
+            status_code=409,
+            detail="Meta only allows replies within 7 days of the customer's last message. "
+                   "Ask them to message you again on Instagram or Messenger.",
+        )
+    account = await database.get_social_account_for_shop(pool, shop, str(social.get("social_page_id") or ""))
+    if account is None or account.get("status") != "active" or not account.get("page_token"):
+        raise HTTPException(status_code=409, detail="This Instagram/Facebook account is no longer connected. Reconnect it in your dashboard.")
+    kwargs: dict[str, Any] = (
+        {"messaging_type": "RESPONSE"} if window == "standard"
+        else {"messaging_type": "MESSAGE_TAG", "tag": "HUMAN_AGENT"}
     )
+    try:
+        for part in social_meta.split_text(text, social["channel"]):
+            mid = await social_meta.send_message(
+                account["page_id"], account["page_token"], {"id": social["external_user"]}, {"text": part}, **kwargs
+            )
+            if mid:
+                await database.claim_meta_event(pool, f"out:{mid}")
+    except social_meta.MetaAPIError as exc:
+        logger.warning("Merchant reply to %s failed for %s: %s", social["channel"], shop, exc)
+        if exc.token_invalid:
+            await database.mark_social_account_error(pool, account["page_id"], "Access was revoked or expired. Reconnect this account.")
+        raise HTTPException(status_code=502, detail="Meta did not accept this reply, so it was not sent. Please try again.") from None
+    return "sent" if window == "standard" else "sent_human_agent"
 
 
 @app.post("/merchant/{shop_domain}/tickets/{ticket_id}/release")
@@ -1776,6 +1996,9 @@ async def merchant_release(
     if ticket is None:
         raise HTTPException(status_code=404, detail="Ticket not found")
     await database.set_human_takeover(pool, shop_domain, ticket["conversation_id"], False)
+    if social_meta.meta_enabled() and ticket.get("channel") in database.SOCIAL_CHANNELS:
+        # Moving from a person back to automation: the next AI reply discloses again (Meta policy).
+        await database.set_ai_disclosed(pool, shop_domain, ticket["conversation_id"], False)
     try:
         await database.add_chat_message(
             pool, shop_domain, ticket["conversation_id"], "system",
@@ -1822,6 +2045,10 @@ class MerchantSettings(BaseModel):
     retention_offer_enabled: bool | None = None
     retention_offer_message: str | None = Field(default=None, max_length=300)
     retention_offer_code: str | None = Field(default=None, max_length=40)
+    social_ai_enabled: bool | None = None
+    comment_dm_enabled: bool | None = None
+    comment_dm_keywords: str | None = Field(default=None, max_length=500)
+    comment_dm_message: str | None = Field(default=None, max_length=640)
 
 
 @app.post("/merchant/{shop_domain}/settings")
@@ -1856,6 +2083,230 @@ async def merchant_rotate_token(
     response = _json({"ok": True, "dashboard_url": url})
     _set_merchant_cookie(response, shop_domain, new_token)  # keep this browser signed in
     return response
+
+
+
+# --------------------------------------------------------------------------
+# Social AI: Meta webhooks (Instagram DMs, Messenger, comment-to-DM) and account connection.
+# Every route here answers 404 unless META_APP_ID, META_APP_SECRET and META_VERIFY_TOKEN are set.
+# --------------------------------------------------------------------------
+social_limiter = SlidingWindowRateLimiter(limit=20, window=60.0)
+META_STATE_COOKIE = "meta_oauth_nonce"
+
+
+def _require_meta() -> None:
+    if not social_meta.meta_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+async def _remove_checkpoint_message(graph: Any, shop: str, conversation_id: str, message_id: str) -> None:
+    """Drop one message (a customer's unsent DM) from the LangGraph history, if it is there."""
+    thread_id = f"{shop}:{conversation_id}"
+    config = {"configurable": {"thread_id": thread_id}}
+    try:
+        async with _lock_for(thread_id):
+            snapshot = await graph.aget_state(config)
+            if snapshot.next or any(getattr(task, "interrupts", ()) for task in snapshot.tasks):
+                return
+            messages = (getattr(snapshot, "values", None) or {}).get("messages", [])
+            if any(getattr(m, "id", None) == message_id for m in messages):
+                await graph.aupdate_state(config, {"messages": [RemoveMessage(id=message_id)]}, as_node="router")
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not remove an unsent message from %s", thread_id)
+
+
+def _social_context(request: Request) -> social_meta.SocialContext:
+    return social_meta.SocialContext(
+        pool=request.app.state.db_pool,
+        graph=request.app.state.graph,
+        run_turn=run_agent_turn,
+        turn_error=AgentTurnError,
+        sync_checkpoint=_sync_checkpoint,
+        remove_message=_remove_checkpoint_message,
+        allow_sender=lambda key: social_limiter.retry_after(key) is None,
+    )
+
+
+@app.get("/webhooks/meta")
+async def meta_webhook_verify(request: Request) -> Response:
+    """Meta's webhook verification handshake (hub.mode / hub.verify_token / hub.challenge)."""
+    _require_meta()
+    params = request.query_params
+    supplied = params.get("hub.verify_token", "")
+    challenge = params.get("hub.challenge", "")
+    if (
+        params.get("hub.mode") == "subscribe"
+        and supplied
+        and _same(supplied, social_meta.verify_token())
+        and re.fullmatch(r"[A-Za-z0-9_\-]{1,200}", challenge)
+    ):
+        return PlainTextResponse(challenge)
+    raise HTTPException(status_code=403, detail="Verification failed")
+
+
+@app.post("/webhooks/meta")
+async def meta_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_hub_signature_256: str | None = Header(default=None),
+) -> Response:
+    """Verify the signature, acknowledge at once, process the events after the response is sent."""
+    _require_meta()
+    body = await request.body()
+    if not social_meta.verify_signature(body, x_hub_signature_256, social_meta.app_secret()):
+        raise HTTPException(status_code=403, detail="Invalid signature")
+    try:
+        payload = json.loads(body or b"{}")
+    except ValueError:
+        return PlainTextResponse("EVENT_RECEIVED")
+    background_tasks.add_task(social_meta.process_payload, _social_context(request), payload)
+    return PlainTextResponse("EVENT_RECEIVED")
+
+
+def _meta_redirect_uri() -> str:
+    return f"{os.environ.get('APP_URL', '').rstrip('/')}/meta/callback"
+
+
+@app.get("/merchant/{shop_domain}/social/connect")
+async def merchant_social_connect(
+    request: Request, shop_domain: str, auth: MerchantAuth = Depends(merchant_auth)
+) -> Response:
+    """Start Facebook Login for Business. The merchant picks Pages / Instagram accounts on Meta's side."""
+    _require_meta()
+    nonce = secrets.token_urlsafe(24)
+    state = social_meta.sign_state(shop_domain, nonce)
+    response = RedirectResponse(
+        social_meta.login_url(state, _meta_redirect_uri()), status_code=303, headers=NO_STORE_HEADERS
+    )
+    response.set_cookie(
+        META_STATE_COOKIE, nonce, max_age=900, httponly=True, secure=True, samesite="lax", path="/meta/callback"
+    )
+    await _audit_if_founder(request, auth, "social_connect_start", shop_domain, {})
+    return response
+
+
+def _social_result_page(shop: str, title: str, lines: list[str]) -> HTMLResponse:
+    items = "".join(f"<li>{html.escape(line)}</li>" for line in lines)
+    page = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' "
+        "content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'>"
+        f"<title>{html.escape(title)}</title></head>"
+        "<body style='font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;color:#1e293b'>"
+        f"<h1 style='font-size:20px'>{html.escape(title)}</h1><ul>{items}</ul>"
+        f"<p><a href='/merchant/{html.escape(shop, quote=True)}'>Back to your dashboard</a></p></body></html>"
+    )
+    return HTMLResponse(page, headers=NO_STORE_HEADERS)
+
+
+@app.get("/meta/callback", response_class=HTMLResponse)
+async def meta_oauth_callback(request: Request) -> Response:
+    """Facebook Login for Business callback: store Page tokens and subscribe each Page to the webhook."""
+    _require_meta()
+    params = request.query_params
+    checked = social_meta.check_state(params.get("state", ""))
+    nonce_cookie = request.cookies.get(META_STATE_COOKIE, "")
+    if checked is None or not nonce_cookie or not _same(checked[1], nonce_cookie) or not _valid_shop(checked[0]):
+        raise HTTPException(status_code=400, detail="This connection link is invalid or has expired. Start again from your dashboard.")
+    shop = checked[0]
+    pool = request.app.state.db_pool
+    tenant = await database.get_tenant(pool, shop)
+    if not tenant or tenant.get("is_demo"):
+        raise HTTPException(status_code=404, detail="Store not found")
+    if params.get("error") or not params.get("code"):
+        response = _social_result_page(shop, "Connection cancelled", ["Nothing was connected. You can try again from your dashboard."])
+        response.delete_cookie(META_STATE_COOKIE, path="/meta/callback")
+        return response
+    try:
+        token = await social_meta.exchange_code(params["code"], _meta_redirect_uri())
+        token = await social_meta.long_lived_user_token(token)
+        meta_user = await social_meta.fetch_me(token)
+        pages = await social_meta.fetch_pages(token)
+    except social_meta.MetaAPIError as exc:
+        logger.warning("Meta connect failed for %s: %s", shop, exc)
+        await database.record_error(pool, shop, "social_connect", "MetaAPIError", str(exc))
+        return _social_result_page(shop, "Could not connect", ["Meta did not accept the login. Please try again."])
+    connected_by = database.keyed_hash(meta_user, "meta-user") if meta_user else None
+    lines: list[str] = []
+    for page in pages:
+        ig = page.get("instagram_business_account") if isinstance(page.get("instagram_business_account"), dict) else {}
+        page_id, page_token = str(page["id"]), str(page["access_token"])
+        await database.upsert_social_account(
+            pool, shop, page_id=page_id, page_name=str(page.get("name") or "")[:200] or None,
+            page_token=page_token, ig_user_id=str(ig.get("id")) if ig.get("id") else None,
+            ig_username=str(ig.get("username") or "")[:100] or None, connected_by=connected_by,
+        )
+        label = str(page.get("name") or page_id) + (f" + Instagram @{ig['username']}" if ig.get("username") else "")
+        try:
+            await social_meta.subscribe_page(page_id, page_token)
+            lines.append(f"Connected: {label}")
+        except social_meta.MetaAPIError as exc:
+            await database.set_social_account_note(pool, page_id, f"Webhook subscription failed ({exc.code}). Reconnect to retry.")
+            lines.append(f"Connected, but Meta refused the message subscription for {label}. Reconnect to retry.")
+    if not pages:
+        lines.append("No Facebook Page was shared. Choose at least one Page (and its Instagram account) when Meta asks.")
+    await database.audit_log(pool, "merchant", "social_connect", shop, {"pages": len(pages)}, _client_ip(request))
+    response = _social_result_page(shop, "Instagram & Facebook", lines)
+    response.delete_cookie(META_STATE_COOKIE, path="/meta/callback")
+    return response
+
+
+@app.post("/merchant/{shop_domain}/social/{page_id}/disconnect")
+async def merchant_social_disconnect(
+    request: Request, shop_domain: str, page_id: str, auth: MerchantAuth = Depends(merchant_auth)
+) -> JSONResponse:
+    _require_meta()
+    _require_csrf_header(request, auth)
+    if not re.fullmatch(r"\d{1,30}", page_id):
+        raise HTTPException(status_code=404, detail="Account not found")
+    pool = request.app.state.db_pool
+    account = await database.get_social_account_for_shop(pool, shop_domain, page_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if account.get("page_token"):
+        try:
+            await social_meta.unsubscribe_page(page_id, account["page_token"])
+        except social_meta.MetaAPIError as exc:
+            logger.info("Unsubscribe on disconnect failed for %s: %s", shop_domain, exc)
+    await database.disconnect_social_account(pool, shop_domain, page_id)
+    await _audit_if_founder(request, auth, "social_disconnect", shop_domain, {"page_id": page_id})
+    return _json({"ok": True})
+
+
+def _deletion_code(user_id: str) -> str:
+    return database.keyed_hash(user_id, "meta-deletion")[:16]
+
+
+@app.post("/meta/data-deletion")
+async def meta_data_deletion(request: Request) -> JSONResponse:
+    """Meta's Data Deletion Request Callback: forget the Pages this Facebook user connected."""
+    _require_meta()
+    form = {k: v[0] for k, v in parse_qs((await request.body()).decode("utf-8", "replace")).items() if v}
+    data = social_meta.parse_signed_request(form.get("signed_request", ""), social_meta.app_secret())
+    if not data or not data.get("user_id"):
+        raise HTTPException(status_code=400, detail="Invalid signed_request")
+    user_id = str(data["user_id"])
+    deleted = await database.delete_social_accounts_connected_by(
+        request.app.state.db_pool, database.keyed_hash(user_id, "meta-user")
+    )
+    code = _deletion_code(user_id)
+    logger.info("Meta data deletion request handled (%s accounts)", deleted)
+    base = os.environ.get("APP_URL", "").rstrip("/")
+    return JSONResponse({"url": f"{base}/meta/data-deletion/status?code={code}", "confirmation_code": code})
+
+
+@app.get("/meta/data-deletion/status", response_class=HTMLResponse)
+async def meta_data_deletion_status(code: str = Query(default="", max_length=32)) -> HTMLResponse:
+    _require_meta()
+    safe = html.escape(re.sub(r"[^a-f0-9]", "", code)[:16])
+    return HTMLResponse(
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'><title>Data deletion</title></head>"
+        "<body style='font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px'>"
+        f"<h1 style='font-size:20px'>Deletion request {safe}</h1>"
+        "<p>Completed. Agentsier deleted the Facebook Pages and Instagram accounts you connected, including "
+        "their access tokens. Conversations are kept by the store you were helping and follow its own deletion "
+        "rules (90 days after the last message at most).</p></body></html>",
+        headers=NO_STORE_HEADERS,
+    )
 
 
 
