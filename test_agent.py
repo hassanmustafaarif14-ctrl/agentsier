@@ -1660,7 +1660,7 @@ def test_demo_page_is_a_single_chat_stage_with_scenario_tabs_and_the_store_brand
     assert "Book a 15-min call" in page and "Powered by" in page and "agentsier.com/book-demo" in page
     monkeypatch.setenv("DEMO_CTA_URL", "https://agentsier.example/start")
     cta_page = client.get("/demo/tok_demo_12345").text
-    assert "https://agentsier.example/start" in cta_page and "Install now" in cta_page
+    assert "https://agentsier.example/start" in cta_page and "Get this for your store" in cta_page
     tenant["demo_catalog"] = {**tenant["demo_catalog"], "theme_color": "red"}
     assert "--brand:#111827" in client.get("/demo/tok_demo_12345").text, "an invalid colour falls back to the default"
 
