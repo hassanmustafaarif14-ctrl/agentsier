@@ -244,6 +244,29 @@ async def widget_js() -> Response:
     )
 
 
+@app.get("/")
+async def app_home(request: Request) -> Response:
+    """Shopify admin opens the app here (application_url). Verify Shopify's HMAC, then
+    send the merchant into their dashboard, or into install if the store is not connected."""
+    params = dict(request.query_params)
+    shop = params.get("shop", "")
+    if not params.get("hmac") or not _valid_shop(shop):
+        return RedirectResponse("https://agentsier.com", status_code=302)
+    if not verify_oauth_hmac(params, _env("SHOPIFY_CLIENT_SECRET")):
+        raise HTTPException(status_code=401, detail="Invalid HMAC")
+    try:
+        if abs(time.time() - int(params.get("timestamp", "0"))) > 600:
+            raise HTTPException(status_code=401, detail="Link expired, open the app again from Shopify")
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid timestamp") from None
+    tenant = await database.get_tenant(request.app.state.db_pool, shop)
+    if not tenant or not tenant.get("dashboard_token") or tenant.get("is_demo"):
+        return RedirectResponse(f"/shopify/install?shop={quote(shop, safe='')}", status_code=302)
+    response = RedirectResponse(f"/merchant/{shop}", status_code=303, headers=NO_STORE_HEADERS)
+    _set_merchant_cookie(response, shop, str(tenant["dashboard_token"]))
+    return response
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
