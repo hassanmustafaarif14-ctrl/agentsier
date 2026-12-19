@@ -1645,7 +1645,7 @@ def test_demo_page_is_a_single_chat_stage_with_scenario_tabs_and_the_store_brand
     page = client.get("/demo/tok_demo_12345").text
     assert "--brand:#1d4ed8" in page and 'data-color="#1d4ed8"' in page and "#f6f4ef" in page
     for tab, sentence in (("Find a product", "something popular"), ("Track an order", "#1001"),
-                          ("Cancel an order", "#1002? I changed my mind"), ("Shipped order", "#1003")):
+                          ("Cancel an order", "#1002? I changed my mind"), ("Already delivered", "#1003")):
         assert tab in page and sentence in page
     assert "COD" not in page and "Cash on Delivery" not in page, "a USD store gets no cash-on-delivery wording"
     tenant["demo_catalog"] = {**tenant["demo_catalog"], "currency": "PKR"}
@@ -1657,10 +1657,10 @@ def test_demo_page_is_a_single_chat_stage_with_scenario_tabs_and_the_store_brand
     assert "class='card'" not in page, "no scraped product grid beside the chat"
     assert "data-starters" not in page and 'data-headerless="true"' in page
     assert "Order actions are simulated" in page and "public catalog" in page
-    assert "Add to Shopify" not in page, "no call-to-action button unless DEMO_CTA_URL is set"
+    assert "Book a 15-min call" in page and "Powered by" in page and "agentsier.com/book-demo" in page
     monkeypatch.setenv("DEMO_CTA_URL", "https://agentsier.example/start")
     cta_page = client.get("/demo/tok_demo_12345").text
-    assert "https://agentsier.example/start" in cta_page and "Add to Shopify" in cta_page
+    assert "https://agentsier.example/start" in cta_page and "Install now" in cta_page
     tenant["demo_catalog"] = {**tenant["demo_catalog"], "theme_color": "red"}
     assert "--brand:#111827" in client.get("/demo/tok_demo_12345").text, "an invalid colour falls back to the default"
 
