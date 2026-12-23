@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 
 from shopify_tools import (
     cancel_order,
+    change_item,
     fetch_order,
     read_faq,
     save_support_ticket,
@@ -75,7 +76,7 @@ class RouteDecision(BaseModel):
 
 # Revenue / merchant-admin tools are deliberately absent from every list.
 SPECIALIST_TOOLS: dict[str, list[BaseTool]] = {
-    "order": [fetch_order, cancel_order, update_address, read_faq, save_support_ticket],
+    "order": [fetch_order, cancel_order, update_address, change_item, read_faq, save_support_ticket],
     "sales": [search_products, read_faq],
     "policy": [read_faq, save_support_ticket],
     "escalation": [save_support_ticket, read_faq],
@@ -106,7 +107,8 @@ def _common_rules(state: AgentState) -> str:
 
 
 _ORDER_RULES = (
-    "YOUR ROLE: order support (status, tracking, cancellation, address change).\n"
+    "YOUR ROLE: order support (status, tracking, cancellation, address change, swapping an item "
+    "for another size, colour or option).\n"
     "- To look up or change an order you need the order number AND either the email used at "
     "checkout OR the phone number on the order. {identity}\n"
     "- Do not call any order tool until you have the order number and one of email/phone "
@@ -116,11 +118,19 @@ _ORDER_RULES = (
     "not retry it.\n"
     "- Pass exactly what the shopper gave you. Never guess or fill in an email or "
     "order number.\n"
-    "- cancel_order and update_address automatically ask the shopper for confirmation. "
-    "Do not ask for confirmation yourself; just call the tool when the shopper has "
+    "- cancel_order, update_address and change_item automatically ask the shopper for "
+    "confirmation. Do not ask for confirmation yourself; just call the tool when the shopper has "
     "clearly requested the change and given the details.\n"
-    "- Only UNFULFILLED orders can be cancelled or have their address changed. "
-    "If a tool says otherwise, explain and offer a support ticket.\n"
+    "- To change the size, colour or another option of an item already ordered, call change_item "
+    "with `item` = the product name the shopper used (empty if they did not say and the order may "
+    "have one item) and `new_options` = exactly what they want instead (for example 'Size L' or "
+    "'Black, M'). If the tool asks which item, ask the shopper and call it again. To swap for a "
+    "DIFFERENT product, do not use change_item: offer a support ticket.\n"
+    "- Only UNFULFILLED orders can be cancelled, have their address changed or have an item "
+    "swapped. The store may also switch these off or allow them only for a few hours after the "
+    "order, and item swaps are usually only allowed at the same price. If a tool refuses for any "
+    "of these reasons, explain its reason in one sentence and offer a support ticket; never try to "
+    "work around it.\n"
     "- Refund requests, returns, damaged or lost parcels for DELIVERED orders: do not "
     "promise anything. Collect the order number, the issue and the shopper's email, "
     "then call save_support_ticket.\n"
@@ -309,7 +319,9 @@ def _chat_model(model_name: str) -> ChatGoogleGenerativeAI:
 _ROUTER_PROMPT = (
     "Classify the shopper's latest message for an online store's support bot.\n"
     "Routes:\n"
-    "- order: status, tracking, cancel, change address, refund/return for an order.\n"
+    "- order: status, tracking, cancel, change address, change the size/colour/option of an "
+    "item already ordered (exchange before shipping), refund/return for an order.\n"
+    "- A request to change the size or colour of something ALREADY ORDERED is 'order', not 'sales'.\n"
     "- sales: finding or recommending products, availability, buying.\n"
     "- policy: shipping, returns, payment, store policy or general questions.\n"
     "- escalation: complaints, anger, wants a human, unresolved problems.\n"
