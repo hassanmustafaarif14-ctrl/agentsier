@@ -7,7 +7,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY main.py agent_graph.py shopify_tools.py database.py widget.js ./
+COPY main.py agent_graph.py shopify_tools.py database.py social_meta.py widget.js ./
 
 RUN useradd --create-home --uid 10001 app && chown -R app /app
 USER app
