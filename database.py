@@ -48,6 +48,10 @@ UPDATABLE_TENANT_FIELDS: frozenset[str] = frozenset(
         "retention_offer_enabled",
         "retention_offer_message",
         "retention_offer_code",
+        "social_ai_enabled",
+        "comment_dm_enabled",
+        "comment_dm_keywords",
+        "comment_dm_message",
         "plan_tier",
         "monthly_message_quota",
         "is_active",
@@ -271,6 +275,46 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_tickets_shop_status ON tickets(shop_domain, status)",
     "CREATE INDEX IF NOT EXISTS idx_tickets_shop_email ON tickets(shop_domain, lower(customer_email))",
+    # Social AI (Instagram DMs, Messenger, comment-to-DM). Unused unless META_* variables are set.
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS social_ai_enabled BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS comment_dm_enabled BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS comment_dm_keywords TEXT",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS comment_dm_message TEXT",
+    """
+    CREATE TABLE IF NOT EXISTS social_accounts (
+        page_id      TEXT PRIMARY KEY,
+        shop_domain  TEXT NOT NULL REFERENCES tenants(shop_domain) ON DELETE CASCADE,
+        page_name    TEXT,
+        ig_user_id   TEXT,
+        ig_username  TEXT,
+        page_token   TEXT NOT NULL DEFAULT '',
+        status       TEXT NOT NULL DEFAULT 'active',
+        last_error   TEXT,
+        connected_by TEXT,
+        connected_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at   TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_social_accounts_ig ON social_accounts(ig_user_id) WHERE ig_user_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_social_accounts_shop ON social_accounts(shop_domain)",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS channel TEXT DEFAULT 'web'",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS social_page_id TEXT",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS external_user_hash TEXT",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS external_user TEXT",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_inbound_at TIMESTAMPTZ",
+    "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS ai_disclosed_at TIMESTAMPTZ",
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_social_user
+        ON conversations(shop_domain, external_user_hash) WHERE external_user_hash IS NOT NULL
+    """,
+    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS external_mid TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_mid ON chat_messages(external_mid) WHERE external_mid IS NOT NULL",
+    """
+    CREATE TABLE IF NOT EXISTS meta_webhook_events (
+        event_key  TEXT PRIMARY KEY,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
 )
 
 
@@ -657,7 +701,8 @@ def validate_webhook_url(url: str) -> str:
 
 _TICKET_COLUMNS = sql.SQL(
     "ticket_id, conversation_id, customer_email, issue, status, created_at, resolved_at, "
-    "alert_sent_at, alert_error"
+    "alert_sent_at, alert_error, "
+    "(SELECT cv.channel FROM conversations cv WHERE cv.conversation_id = tickets.conversation_id) AS channel"
 )
 
 
@@ -1201,6 +1246,7 @@ async def run_retention_cleanup(
 
         await conn.execute("DELETE FROM lookup_failures WHERE created_at < NOW() - INTERVAL '1 day'")
         await conn.execute("DELETE FROM error_events WHERE ts < NOW() - INTERVAL '30 days'")
+        await conn.execute("DELETE FROM meta_webhook_events WHERE created_at < NOW() - INTERVAL '7 days'")
 
     for shop in expired_demos:
         await delete_tenant_data(pool, shop)
@@ -1350,3 +1396,287 @@ async def append_faq_entry(
             (entry, shop_domain, entry, max_length),
         )
         return (await cursor.fetchone()) is not None
+
+# --------------------------------------------------------------------------
+# Social AI: connected Facebook Pages / Instagram accounts and social conversations
+# --------------------------------------------------------------------------
+SOCIAL_CHANNELS = frozenset({"messenger", "instagram"})
+_SOCIAL_ACCOUNT_COLUMNS = (
+    "page_id, shop_domain, page_name, ig_user_id, ig_username, status, last_error, connected_at, updated_at"
+)
+
+
+def _social_account_row(row: Any, with_token: bool) -> dict[str, Any]:
+    data = dict(row)
+    token = data.pop("page_token", None)
+    if with_token:
+        data["page_token"] = decrypt_secret(str(token)) if token else ""
+    return data
+
+
+async def upsert_social_account(
+    pool: AsyncConnectionPool,
+    shop_domain: str,
+    *,
+    page_id: str,
+    page_name: str | None,
+    page_token: str,
+    ig_user_id: str | None,
+    ig_username: str | None,
+    connected_by: str | None,
+) -> dict[str, Any]:
+    """Store (or refresh) a connected Page. A Page belongs to exactly one store: the latest connect wins.
+
+    Only a person with a role on the Page can produce its token, so reconnecting from another store
+    requires real Page access.
+    """
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            if ig_user_id:  # an IG account can be linked to one Page only; drop a stale link
+                await conn.execute(
+                    "UPDATE social_accounts SET ig_user_id = NULL, ig_username = NULL "
+                    "WHERE ig_user_id = %s AND page_id <> %s",
+                    (ig_user_id, page_id),
+                )
+            cursor = await conn.execute(
+                f"""
+                INSERT INTO social_accounts
+                    (page_id, shop_domain, page_name, ig_user_id, ig_username, page_token, status,
+                     last_error, connected_by, connected_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, 'active', NULL, %s, NOW(), NOW())
+                ON CONFLICT (page_id) DO UPDATE SET
+                    shop_domain = EXCLUDED.shop_domain, page_name = EXCLUDED.page_name,
+                    ig_user_id = EXCLUDED.ig_user_id, ig_username = EXCLUDED.ig_username,
+                    page_token = EXCLUDED.page_token, status = 'active', last_error = NULL,
+                    connected_by = EXCLUDED.connected_by, updated_at = NOW()
+                RETURNING {_SOCIAL_ACCOUNT_COLUMNS}
+                """,
+                (page_id, shop_domain, page_name, ig_user_id, ig_username, encrypt_secret(page_token), connected_by),
+            )
+            row = await cursor.fetchone()
+    if row is None:  # pragma: no cover - RETURNING always yields a row
+        raise RuntimeError("Social account upsert returned no row")
+    return dict(row)
+
+
+async def list_social_accounts(pool: AsyncConnectionPool, shop_domain: str) -> list[dict[str, Any]]:
+    """The store's connected Pages, without tokens (safe to show in the dashboard)."""
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            f"SELECT {_SOCIAL_ACCOUNT_COLUMNS} FROM social_accounts WHERE shop_domain = %s ORDER BY connected_at",
+            (shop_domain,),
+        )
+        rows = await cursor.fetchall()
+    return [dict(row) for row in rows]
+
+
+async def get_social_account(
+    pool: AsyncConnectionPool, *, page_id: str | None = None, ig_user_id: str | None = None
+) -> dict[str, Any] | None:
+    """Look up an active account (with its decrypted Page token) by Page id or Instagram account id."""
+    if page_id:
+        where, value = "page_id = %s", page_id
+    elif ig_user_id:
+        where, value = "ig_user_id = %s", ig_user_id
+    else:
+        return None
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            f"SELECT {_SOCIAL_ACCOUNT_COLUMNS}, page_token FROM social_accounts "
+            f"WHERE {where} AND status = 'active'",
+            (value,),
+        )
+        row = await cursor.fetchone()
+    return _social_account_row(row, with_token=True) if row else None
+
+
+async def get_social_account_for_shop(
+    pool: AsyncConnectionPool, shop_domain: str, page_id: str
+) -> dict[str, Any] | None:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            f"SELECT {_SOCIAL_ACCOUNT_COLUMNS}, page_token FROM social_accounts "
+            "WHERE shop_domain = %s AND page_id = %s",
+            (shop_domain, page_id),
+        )
+        row = await cursor.fetchone()
+    return _social_account_row(row, with_token=True) if row else None
+
+
+async def disconnect_social_account(pool: AsyncConnectionPool, shop_domain: str, page_id: str) -> bool:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE social_accounts SET status = 'disconnected', page_token = '', updated_at = NOW()
+            WHERE shop_domain = %s AND page_id = %s RETURNING page_id
+            """,
+            (shop_domain, page_id),
+        )
+        return (await cursor.fetchone()) is not None
+
+
+async def mark_social_account_error(pool: AsyncConnectionPool, page_id: str, error: str) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE social_accounts SET status = 'error', last_error = %s, updated_at = NOW() WHERE page_id = %s",
+            (error[:300], page_id),
+        )
+
+
+async def set_social_account_note(pool: AsyncConnectionPool, page_id: str, note: str | None) -> None:
+    """Record a non-fatal problem (for example a failed webhook subscription) without disabling the Page."""
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE social_accounts SET last_error = %s, updated_at = NOW() WHERE page_id = %s",
+            (note[:300] if note else None, page_id),
+        )
+
+
+async def delete_social_accounts_connected_by(pool: AsyncConnectionPool, connected_by: str) -> int:
+    """Meta data-deletion callback: forget every Page this Facebook user connected."""
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM social_accounts WHERE connected_by = %s RETURNING page_id", (connected_by,)
+        )
+        return len(await cursor.fetchall())
+
+
+async def claim_meta_event(pool: AsyncConnectionPool, event_key: str) -> bool:
+    """True the first time a key is seen (webhook dedupe / send-at-most-once), False afterwards."""
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "INSERT INTO meta_webhook_events (event_key) VALUES (%s) ON CONFLICT DO NOTHING RETURNING event_key",
+            (event_key[:300],),
+        )
+        return (await cursor.fetchone()) is not None
+
+
+async def release_meta_event(pool: AsyncConnectionPool, event_key: str) -> None:
+    async with pool.connection() as conn:
+        await conn.execute("DELETE FROM meta_webhook_events WHERE event_key = %s", (event_key[:300],))
+
+
+async def meta_event_seen(pool: AsyncConnectionPool, event_key: str) -> bool:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "SELECT 1 AS seen FROM meta_webhook_events WHERE event_key = %s", (event_key[:300],)
+        )
+        return (await cursor.fetchone()) is not None
+
+
+def social_user_hash(channel: str, account_id: str, user_id: str) -> str:
+    return keyed_hash(f"{channel}:{account_id}:{user_id}", "social-user")
+
+
+async def get_or_create_social_conversation(
+    pool: AsyncConnectionPool, shop_domain: str, channel: str, page_id: str, user_id: str
+) -> dict[str, Any]:
+    """Find or create the conversation for one Instagram/Messenger user of one connected Page.
+
+    Returns conversation_id, created (bool), last_inbound_at and ai_disclosed_at (before this message).
+    """
+    if channel not in SOCIAL_CHANNELS:
+        raise ValueError(f"Unknown social channel: {channel}")
+    user_hash = social_user_hash(channel, page_id, user_id)
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT conversation_id, last_inbound_at, ai_disclosed_at FROM conversations
+            WHERE shop_domain = %s AND external_user_hash = %s
+            """,
+            (shop_domain, user_hash),
+        )
+        row = await cursor.fetchone()
+        if row:
+            return {**dict(row), "created": False}
+        new_id = str(uuid.uuid4())
+        cursor = await conn.execute(
+            """
+            INSERT INTO conversations
+                (conversation_id, shop_domain, session_secret, channel, social_page_id,
+                 external_user_hash, external_user)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (shop_domain, external_user_hash) WHERE external_user_hash IS NOT NULL DO NOTHING
+            RETURNING conversation_id
+            """,
+            (new_id, shop_domain, sha256_hex(secrets.token_urlsafe(32)), channel, page_id, user_hash,
+             encrypt_secret(user_id)),
+        )
+        inserted = await cursor.fetchone()
+        if inserted is None:  # a concurrent webhook created it first
+            cursor = await conn.execute(
+                "SELECT conversation_id, last_inbound_at, ai_disclosed_at FROM conversations "
+                "WHERE shop_domain = %s AND external_user_hash = %s",
+                (shop_domain, user_hash),
+            )
+            row = await cursor.fetchone()
+            return {**dict(row), "created": False}
+    return {"conversation_id": new_id, "last_inbound_at": None, "ai_disclosed_at": None, "created": True}
+
+
+async def find_social_conversation(
+    pool: AsyncConnectionPool, shop_domain: str, channel: str, page_id: str, user_id: str
+) -> str | None:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "SELECT conversation_id FROM conversations WHERE shop_domain = %s AND external_user_hash = %s",
+            (shop_domain, social_user_hash(channel, page_id, user_id)),
+        )
+        row = await cursor.fetchone()
+    return str(row["conversation_id"]) if row else None
+
+
+async def touch_social_inbound(pool: AsyncConnectionPool, shop_domain: str, conversation_id: str) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE conversations SET last_inbound_at = NOW(), last_active_at = NOW() "
+            "WHERE shop_domain = %s AND conversation_id = %s",
+            (shop_domain, conversation_id),
+        )
+
+
+async def set_ai_disclosed(
+    pool: AsyncConnectionPool, shop_domain: str, conversation_id: str, disclosed: bool
+) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE conversations SET ai_disclosed_at = CASE WHEN %s THEN NOW() ELSE NULL END "
+            "WHERE shop_domain = %s AND conversation_id = %s",
+            (disclosed, shop_domain, conversation_id),
+        )
+
+
+async def get_social_conversation(
+    pool: AsyncConnectionPool, shop_domain: str, conversation_id: str
+) -> dict[str, Any] | None:
+    """Channel details for a conversation. None for web chats (and unknown ids)."""
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT channel, social_page_id, external_user, last_inbound_at FROM conversations
+            WHERE shop_domain = %s AND conversation_id = %s AND channel IN ('messenger', 'instagram')
+            """,
+            (shop_domain, conversation_id),
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    data["external_user"] = decrypt_secret(str(data["external_user"])) if data.get("external_user") else ""
+    return data
+
+
+async def set_chat_message_mid(pool: AsyncConnectionPool, message_id: int, external_mid: str) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE chat_messages SET external_mid = %s WHERE id = %s", (external_mid[:300], message_id)
+        )
+
+
+async def delete_chat_messages_by_mid(pool: AsyncConnectionPool, shop_domain: str, external_mid: str) -> int:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "DELETE FROM chat_messages WHERE shop_domain = %s AND external_mid = %s RETURNING id",
+            (shop_domain, external_mid[:300]),
+        )
+        return len(await cursor.fetchall())
