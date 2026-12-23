@@ -26,3 +26,6 @@ Read `HANDOFF.md` (the handoff document) first for status, decisions and what is
     npm install && npm test         # widget (needs Node 20+)
 
 Keep `extensions/agentsier-chat/assets/agentsier-widget.js` identical to `widget.js` (a test checks it).
+
+## Order changes in chat
+Shoppers can cancel, change the address of, or swap the size/colour of an item on an unshipped order (`change_item` uses Shopify order editing and needs the `write_order_edits` scope). Merchants control this in Store settings (on/off per action, same-price-only swaps, edit window in hours); the dashboard's "Saved for you" card counts what the assistant solved without a ticket. Details and the scope roll-out steps are in `HANDOFF.md`.

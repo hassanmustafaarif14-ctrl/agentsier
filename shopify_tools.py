@@ -409,6 +409,62 @@ def cancellation_block_reason(
     return None
 
 
+# --------------------------------------------------------------------------
+# Merchant rules for self-service order changes (shared by cancel, address change and item swap)
+# --------------------------------------------------------------------------
+TICKET_OFFER = "I can log a support ticket so the team can help."
+_ACTION_SWITCHES = {
+    # action: (tenant column, default when unset, shopper-facing reason when switched off)
+    "cancel": ("allow_auto_cancel", False, "This store doesn't allow automatic cancellations."),
+    "address": ("allow_address_change", True, "This store doesn't allow address changes through chat."),
+    "swap": ("allow_item_swap", True, "This store doesn't allow size or colour changes through chat."),
+}
+
+
+def action_disabled_reason(action: str, tenant: dict[str, Any]) -> str | None:
+    """None when the merchant allows this kind of change. Unset switches use the column default."""
+    column, default, reason = _ACTION_SWITCHES[action]
+    value = tenant.get(column)
+    allowed = default if value is None else bool(value)
+    return None if allowed else reason
+
+
+def edit_window_reason(
+    order: dict[str, Any], tenant: dict[str, Any], now: datetime | None = None
+) -> str | None:
+    """edit_window_hours: 0 or unset = until fulfilled; N = only within N hours of the order."""
+    try:
+        window = int(tenant.get("edit_window_hours") or 0)
+    except (TypeError, ValueError):
+        window = 0
+    created = order.get("createdAt")
+    if window <= 0 or not created:
+        return None
+    try:
+        placed = datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if placed.tzinfo is None:
+        placed = placed.replace(tzinfo=timezone.utc)
+    if (now or datetime.now(timezone.utc)) - placed > timedelta(hours=window):
+        hours = "1 hour" if window == 1 else f"{window} hours"
+        return f"Orders can only be changed through chat within {hours} of being placed."
+    return None
+
+
+def order_change_block_reason(
+    action: str, order: dict[str, Any], tenant: dict[str, Any], now: datetime | None = None
+) -> str | None:
+    """Shared guard: the merchant's on/off switch, then the edit window. None = allowed."""
+    return action_disabled_reason(action, tenant) or edit_window_reason(order, tenant, now)
+
+
+async def _count(ctx: "ToolContext", kind: str, order_number: str | None = None) -> None:
+    """Record a self-service win for the dashboard's "Saved for you" counter (never for demos)."""
+    if not _is_demo(ctx):
+        await database.record_self_service_event(ctx.db_pool, ctx.shop_domain, kind, order_number)
+
+
 def _retention_offer_text(tenant: dict[str, Any]) -> str | None:
     """Save-the-sale message shown before the shopper confirms a cancellation."""
     if not tenant.get("retention_offer_enabled"):
@@ -696,6 +752,7 @@ async def fetch_order(
             )
         order = await _guarded_lookup(ctx, order_number, email, phone)
         await _remember_customer(ctx, order, email)
+        await _count(ctx, "order_lookup", order.get("name"))
         return _format_order(order)
     except OrderVerificationError as exc:
         return str(exc)
@@ -823,11 +880,9 @@ async def cancel_order(
                 + "On a real store, the merchant is alerted to restock the items and the shopper "
                 "gets a cancellation email."
             )
-        if not ctx.tenant.get("allow_auto_cancel"):
-            return (
-                "This store doesn't allow automatic cancellations. "
-                "I can log a support ticket so the team can help."
-            )
+        disabled = action_disabled_reason("cancel", ctx.tenant)
+        if disabled:
+            return f"{disabled} {TICKET_OFFER}"
 
         order = await _guarded_lookup(ctx, order_number, email, phone)
         await _remember_customer(ctx, order, email)
@@ -839,9 +894,11 @@ async def cancel_order(
                 "and can no longer be cancelled automatically. "
                 "I can log a support ticket for the team instead."
             )
-        blocked = cancellation_block_reason(order, ctx.tenant)
+        blocked = order_change_block_reason("cancel", order, ctx.tenant) or cancellation_block_reason(
+            order, ctx.tenant
+        )
         if blocked:
-            return f"{blocked} I can log a support ticket so the team can help."
+            return f"{blocked} {TICKET_OFFER}"
 
         offer = _retention_offer_text(ctx.tenant)
         if offer:
@@ -876,6 +933,7 @@ async def cancel_order(
             fresh.get("cancelledAt")
             or fresh.get("displayFulfillmentStatus") != UNFULFILLED
             or cancellation_block_reason(fresh, ctx.tenant)
+            or order_change_block_reason("cancel", fresh, ctx.tenant)
         ):
             return (
                 f"Order {fresh['name']} changed status while we were talking and "
@@ -910,6 +968,7 @@ async def cancel_order(
                 "contact the store."
             )
 
+        await _count(ctx, "order_cancelled", fresh.get("name"))
         if status in REFUNDABLE_STATUSES:
             return (
                 f"Order {fresh['name']} has been cancelled. Your refund to the original payment "
@@ -978,6 +1037,9 @@ async def update_address(
         ctx = await _tool_context(state, config)
         if _is_demo(ctx):
             return DEMO_ORDER_REPLY
+        disabled = action_disabled_reason("address", ctx.tenant)
+        if disabled:
+            return f"{disabled} {TICKET_OFFER}"
         address1, city = address1.strip(), city.strip()
         province_code, zip_code = province_code.strip().upper(), zip_code.strip()
         country_code = country_code.strip().upper()
@@ -1000,6 +1062,9 @@ async def update_address(
                 "so its address can no longer be changed automatically. "
                 "I can log a support ticket for the team instead."
             )
+        blocked = order_change_block_reason("address", order, ctx.tenant)
+        if blocked:
+            return f"{blocked} {TICKET_OFFER}"
 
         current = order.get("shippingAddress") or {}
         current_country = str(current.get("countryCode") or "").upper()
@@ -1045,7 +1110,11 @@ async def update_address(
             ctx.shop_domain, ctx.access_token, order_number, email,
             ctx.logged_in_customer_id, phone=phone,
         )
-        if fresh.get("cancelledAt") or fresh.get("displayFulfillmentStatus") != UNFULFILLED:
+        if (
+            fresh.get("cancelledAt")
+            or fresh.get("displayFulfillmentStatus") != UNFULFILLED
+            or order_change_block_reason("address", fresh, ctx.tenant)
+        ):
             return (
                 f"Order {fresh['name']} changed status while we were talking, so its "
                 "address was not changed."
@@ -1087,6 +1156,7 @@ async def update_address(
                 "I can log a support ticket so the team can help."
             )
 
+        await _count(ctx, "address_changed", fresh.get("name"))
         reply = (
             f"The shipping address for order {fresh['name']} is now "
             f"{address1}, {city}, {province_code} {zip_code}, {country_code}."
@@ -1115,6 +1185,463 @@ async def update_address(
         return _CONTEXT_ERROR_REPLY
     except ShopifyAPIError:
         logger.exception("update_address failed")
+        return _API_ERROR_REPLY
+
+
+# --------------------------------------------------------------------------
+# Item swap: change size / colour / another option of an unfulfilled line (Shopify order editing)
+# --------------------------------------------------------------------------
+SWAP_ORDER_QUERY = """
+query SwapOrder($id: ID!) {
+  order(id: $id) {
+    id
+    name
+    cancelledAt
+    createdAt
+    displayFulfillmentStatus
+    totalOutstandingSet { shopMoney { amount currencyCode } }
+    lineItems(first: 50) {
+      nodes {
+        id
+        title
+        quantity
+        currentQuantity
+        unfulfilledQuantity
+        merchantEditable
+        variantTitle
+        originalUnitPriceSet { shopMoney { amount currencyCode } }
+        variant {
+          id
+          title
+          price
+          selectedOptions { name value }
+          product {
+            id
+            title
+            hasOnlyDefaultVariant
+            variants(first: 100) {
+              nodes { id title price availableForSale selectedOptions { name value } }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+ORDER_EDIT_BEGIN = """
+mutation SwapBegin($id: ID!) {
+  orderEditBegin(id: $id) {
+    calculatedOrder {
+      id
+      lineItems(first: 50) { nodes { id quantity variant { id } } }
+    }
+    userErrors { field message }
+  }
+}
+"""
+ORDER_EDIT_ADD_VARIANT = """
+mutation SwapAddVariant($id: ID!, $variantId: ID!, $quantity: Int!) {
+  orderEditAddVariant(id: $id, variantId: $variantId, quantity: $quantity, allowDuplicates: true) {
+    calculatedLineItem { id quantity }
+    userErrors { field message }
+  }
+}
+"""
+ORDER_EDIT_REMOVE_LINE = """
+mutation SwapRemoveLine($id: ID!, $lineItemId: ID!) {
+  orderEditSetQuantity(id: $id, lineItemId: $lineItemId, quantity: 0, restock: true) {
+    calculatedOrder { id totalOutstandingSet { shopMoney { amount currencyCode } } }
+    userErrors { field message }
+  }
+}
+"""
+ORDER_EDIT_COMMIT = """
+mutation SwapCommit($id: ID!, $staffNote: String) {
+  orderEditCommit(id: $id, notifyCustomer: true, staffNote: $staffNote) {
+    order { id name }
+    userErrors { field message }
+  }
+}
+"""
+MAX_OPTION_TEXT = 120
+_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
+
+
+def _norm(text: Any) -> str:
+    """Lower-case words separated by single spaces ('Navy-Blue / XL' -> 'navy blue xl')."""
+    return " ".join(_WORD_RE.sub(" ", str(text or "").lower()).split())
+
+
+def _contains_phrase(haystack: str, needle: str) -> bool:
+    return bool(needle) and f" {needle} " in f" {haystack} "
+
+
+def _options_label(options: dict[str, str]) -> str:
+    return ", ".join(f"{name} {value}" for name, value in options.items())
+
+
+def _variant_options(variant: dict[str, Any]) -> dict[str, str]:
+    return {str(o.get("name")): str(o.get("value")) for o in (variant.get("selectedOptions") or [])}
+
+
+def _decimal(value: Any) -> Decimal | None:
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def _money_text(amount: Decimal, currency: str) -> str:
+    return f"{amount.quantize(Decimal('0.01'))} {currency}".strip()
+
+
+def pick_line_item(lines: list[dict[str, Any]], item: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Choose the line the shopper means. Returns (line, None) or (None, question/reason)."""
+    swappable = [ln for ln in lines if ln.get("variant") and int(ln.get("currentQuantity") or 0) > 0]
+    if not swappable:
+        return None, "I couldn't find an item on this order that can be changed."
+    wanted = [w for w in _norm(item).split() if len(w) > 1 and w not in {"the", "my", "item", "size", "colour", "color"}]
+    if wanted:
+        scored = []
+        for line in swappable:
+            text = _norm(f"{line.get('title')} {line.get('variantTitle') or ''}")
+            score = sum(1 for w in wanted if _contains_phrase(text, w))
+            scored.append((score, line))
+        best = max(score for score, _ in scored)
+        matches = [line for score, line in scored if score == best and score > 0]
+        if len(matches) == 1:
+            return matches[0], None
+        if matches:
+            swappable = matches
+    if len(swappable) == 1:
+        return swappable[0], None
+    names = "; ".join(
+        f"{ln.get('title')}" + (f" ({ln.get('variantTitle')})" if ln.get("variantTitle") else "")
+        for ln in swappable[:10]
+    )
+    return None, f"Which item would you like to change? This order has: {names}."
+
+
+def find_target_variant(
+    line: dict[str, Any], new_options: str
+) -> tuple[dict[str, Any] | None, dict[str, str], str | None]:
+    """Find the variant of the same product with the requested option values.
+
+    Options the shopper did not mention keep their current value (asking for 'L' on a
+    'Black / M' shirt gives 'Black / L'). Returns (variant, wanted_options, reason_if_none).
+    """
+    current = line["variant"]
+    product = current.get("product") or {}
+    variants = [v for v in ((product.get("variants") or {}).get("nodes") or []) if v.get("id")]
+    if product.get("hasOnlyDefaultVariant") or len(variants) < 2:
+        return None, {}, "This item only comes in one version, so there is nothing to swap it for."
+
+    values_by_option: dict[str, set[str]] = {}
+    for variant in variants:
+        for name, value in _variant_options(variant).items():
+            values_by_option.setdefault(name, set()).add(value)
+
+    request = _norm(new_options)
+    wanted = dict(_variant_options(current))
+    changed = False
+    for name, values in values_by_option.items():
+        hits = [v for v in values if _contains_phrase(request, _norm(v))]
+        if not hits:
+            continue
+        # Prefer the longest match ('Extra Large' over 'Large'), then a value that differs from now.
+        hits.sort(key=lambda v: (len(_norm(v)), v != wanted.get(name)), reverse=True)
+        wanted[name] = hits[0]
+        changed = True
+
+    available = "; ".join(f"{name}: {', '.join(sorted(vals))}" for name, vals in values_by_option.items())
+    if not changed:
+        return None, {}, f"I couldn't match that to an option of {product.get('title') or 'this item'}. Available options are {available}."
+    if wanted == _variant_options(current):
+        return None, wanted, f"Your order already has {product.get('title') or 'this item'} in {_options_label(wanted)}."
+    for variant in variants:
+        if _variant_options(variant) == wanted:
+            return variant, wanted, None
+    return None, wanted, (
+        f"{product.get('title') or 'This item'} isn't made in {_options_label(wanted)}. "
+        f"Available options are {available}."
+    )
+
+
+async def _fetch_swap_order(ctx: ToolContext, order_gid: str) -> dict[str, Any]:
+    data = await shopify_graphql(ctx.shop_domain, ctx.access_token, SWAP_ORDER_QUERY, {"id": order_gid})
+    order = data.get("order")
+    if not order:
+        raise OrderVerificationError(ORDER_NOT_FOUND)
+    return order
+
+
+def _swap_block_reason(order: dict[str, Any], line: dict[str, Any] | None) -> str | None:
+    """Only whole, unfulfilled lines on an unfulfilled, open order can be swapped."""
+    if order.get("cancelledAt"):
+        return f"Order {order.get('name')} has been cancelled, so it can't be changed."
+    if order.get("displayFulfillmentStatus") != UNFULFILLED:
+        return (
+            f"Order {order.get('name')} is {order.get('displayFulfillmentStatus')}, so its items can "
+            "no longer be changed automatically."
+        )
+    if line is not None and int(line.get("unfulfilledQuantity") or 0) < int(line.get("currentQuantity") or 0):
+        return f"{line.get('title')} has already been (partly) shipped, so it can't be changed."
+    if line is not None and line.get("merchantEditable") is False:
+        return f"{line.get('title')} can't be edited on this order (for example a subscription or gift card)."
+    return None
+
+
+def _user_errors(payload: dict[str, Any]) -> str:
+    return "; ".join(str(e.get("message")) for e in (payload.get("userErrors") or []) if e)
+
+
+async def _apply_swap(
+    ctx: ToolContext, order: dict[str, Any], line: dict[str, Any], target: dict[str, Any], note: str
+) -> tuple[str, Decimal | None, str]:
+    """Begin -> add new variant -> remove old line -> check balance -> commit.
+
+    Returns (status, balance_change, currency). status: 'committed', 'price_changed' (not
+    committed: the merchant does not allow it) or 'failed:<detail>'. An uncommitted edit session
+    changes nothing on the order.
+    """
+    quantity = int(line.get("currentQuantity") or line.get("quantity") or 1)
+    data = await shopify_graphql(ctx.shop_domain, ctx.access_token, ORDER_EDIT_BEGIN, {"id": order["id"]})
+    begin = data.get("orderEditBegin") or {}
+    calculated = begin.get("calculatedOrder") or {}
+    if _user_errors(begin) or not calculated.get("id"):
+        return f"failed:{_user_errors(begin) or 'the order could not be opened for editing'}", None, ""
+    calc_id = calculated["id"]
+
+    # A calculated line keeps the numeric id of its order line; fall back to the variant id.
+    line_num = str(line.get("id") or "").rsplit("/", 1)[-1]
+    calc_lines = ((calculated.get("lineItems") or {}).get("nodes")) or []
+    calc_line = next((c for c in calc_lines if str(c.get("id") or "").rsplit("/", 1)[-1] == line_num), None)
+    if calc_line is None:
+        same_variant = [
+            c for c in calc_lines
+            if (c.get("variant") or {}).get("id") == line["variant"]["id"] and int(c.get("quantity") or 0) == quantity
+        ]
+        calc_line = same_variant[0] if len(same_variant) == 1 else None
+    if calc_line is None:
+        return "failed:the item could not be found in the edit", None, ""
+
+    data = await shopify_graphql(
+        ctx.shop_domain, ctx.access_token, ORDER_EDIT_ADD_VARIANT,
+        {"id": calc_id, "variantId": target["id"], "quantity": quantity},
+    )
+    added = data.get("orderEditAddVariant") or {}
+    if _user_errors(added) or not added.get("calculatedLineItem"):
+        return f"failed:{_user_errors(added) or 'the new option could not be added'}", None, ""
+
+    data = await shopify_graphql(
+        ctx.shop_domain, ctx.access_token, ORDER_EDIT_REMOVE_LINE, {"id": calc_id, "lineItemId": calc_line["id"]}
+    )
+    removed = data.get("orderEditSetQuantity") or {}
+    if _user_errors(removed) or not removed.get("calculatedOrder"):
+        return f"failed:{_user_errors(removed) or 'the old option could not be removed'}", None, ""
+
+    before, currency = _money(order.get("totalOutstandingSet"))
+    after, after_currency = _money((removed.get("calculatedOrder") or {}).get("totalOutstandingSet"))
+    change = (_decimal(after) or Decimal(0)) - (_decimal(before) or Decimal(0))
+    currency = after_currency or currency
+    if change != 0 and not ctx.tenant.get("allow_price_change_swaps"):
+        return "price_changed", change, currency
+
+    data = await shopify_graphql(
+        ctx.shop_domain, ctx.access_token, ORDER_EDIT_COMMIT, {"id": calc_id, "staffNote": note[:250]}
+    )
+    commit = data.get("orderEditCommit") or {}
+    if _user_errors(commit) or not commit.get("order"):
+        return f"failed:{_user_errors(commit) or 'Shopify did not save the change'}", None, ""
+    return "committed", change, currency
+
+
+def _demo_swap_reply(ctx: ToolContext, order_number: str, new_options: str) -> str:
+    demo = _demo_order(ctx.tenant, order_number)
+    if demo is None:
+        return DEMO_ORDERS_HINT
+    if demo["displayFulfillmentStatus"] != UNFULFILLED:
+        return (
+            f"Order {demo['name']} is {demo['displayFulfillmentStatus']}, so its items can no longer be "
+            f"changed automatically. {TICKET_OFFER}"
+        )
+    title = demo["lineItems"]["edges"][0]["node"]["title"]
+    wanted = " ".join(str(new_options or "").split())[:MAX_OPTION_TEXT] or "the other option"
+    approved = interrupt(
+        {
+            "type": "confirm_swap",
+            "order_name": demo["name"],
+            "message": f"Please confirm: swap {title} on order {demo['name']} to {title} ({wanted})? "
+            "(Sandbox: no real order will change.)",
+            "yes_label": "Yes, swap it",
+            "no_label": "No, keep it",
+        }
+    )
+    if not approved:
+        return "Item change aborted by customer. The sample order is unchanged."
+    return (
+        f"{title} on order {demo['name']} has been changed to {wanted} in this sandbox. On a real store "
+        "the order is edited in Shopify, the shopper gets an updated order email, and nothing is charged "
+        "when the price stays the same."
+    )
+
+
+@tool
+async def change_item(
+    order_number: str,
+    email: str,
+    phone: str,
+    item: str,
+    new_options: str,
+    state: Annotated[dict, InjectedState],
+    config: RunnableConfig,
+) -> str:
+    """Swap an item on an UNFULFILLED order for another size, colour or option of the same product.
+
+    Provide the order number plus EITHER the checkout email OR the order's phone number (empty
+    string for the one not given; both empty if the shopper is logged in), ``item`` = which product
+    on the order (its name, or empty if the order has one item) and ``new_options`` = what the
+    shopper wants instead, e.g. "Size L" or "Black, M". The shopper is asked to confirm first.
+    Store rules apply: only same-price swaps unless the store allows price changes.
+    """
+    try:
+        ctx = await _tool_context(state, config)
+        disabled = action_disabled_reason("swap", ctx.tenant)
+        if disabled:
+            return f"{disabled} {TICKET_OFFER}"
+        new_options = " ".join(str(new_options or "").split())
+        item = " ".join(str(item or "").split())[:MAX_OPTION_TEXT]
+        if not new_options:
+            return "Please tell me which size, colour or option you'd like instead."
+        if len(new_options) > MAX_OPTION_TEXT:
+            return "Please describe the new option in a few words (for example: Size L, Black)."
+        if _is_demo(ctx):
+            return _demo_swap_reply(ctx, order_number, new_options)
+
+        verified = await _guarded_lookup(ctx, order_number, email, phone)
+        await _remember_customer(ctx, verified, email)
+        order = await _fetch_swap_order(ctx, verified["id"])
+        blocked = _swap_block_reason(order, None) or order_change_block_reason("swap", order, ctx.tenant)
+        if blocked:
+            return f"{blocked} {TICKET_OFFER}"
+
+        line, question = pick_line_item((order.get("lineItems") or {}).get("nodes") or [], item)
+        if line is None:
+            return question or TICKET_OFFER
+        blocked = _swap_block_reason(order, line)
+        if blocked:
+            return f"{blocked} {TICKET_OFFER}"
+
+        target, wanted, reason = find_target_variant(line, new_options)
+        if target is None:
+            return reason or TICKET_OFFER
+        product_title = (line["variant"].get("product") or {}).get("title") or line.get("title")
+        old_label = _options_label(_variant_options(line["variant"])) or line.get("variantTitle") or ""
+        new_label = _options_label(wanted)
+        if not target.get("availableForSale"):
+            return (
+                f"Sorry, {product_title} in {new_label} is out of stock right now, so I can't swap it. "
+                "Your order is unchanged. I can log a support ticket if you'd like the team to help."
+            )
+
+        paid, currency = _money(line.get("originalUnitPriceSet"))
+        old_price, new_price = _decimal(paid), _decimal(target.get("price"))
+        if old_price is None or new_price is None or old_price != new_price:
+            if not ctx.tenant.get("allow_price_change_swaps"):
+                prices = (
+                    f" ({_money_text(new_price, currency)} instead of {_money_text(old_price, currency)})"
+                    if old_price is not None and new_price is not None else ""
+                )
+                return (
+                    f"{product_title} in {new_label} has a different price{prices}, so I can't swap it "
+                    "automatically. Your order is unchanged. I can log a support ticket so the team can "
+                    "help with the difference."
+                )
+
+        summary = f"{product_title} ({old_label}) -> {product_title} ({new_label})"
+        price_note = ""
+        if old_price is not None and new_price is not None and old_price != new_price:
+            price_note = (
+                f" The new option costs {_money_text(new_price, currency)} instead of "
+                f"{_money_text(old_price, currency)}; the store settles the difference with you."
+            )
+        approved = interrupt(
+            {
+                "type": "confirm_swap",
+                "order_name": order["name"],
+                "message": f"Please confirm: on order {order['name']}, swap {summary}?{price_note}",
+                "yes_label": "Yes, swap it",
+                "no_label": "No, keep it",
+            }
+        )
+        if not approved:
+            return "Item change aborted by customer. The order is unchanged."
+
+        # Re-check everything after the shopper answered: the order may have shipped meanwhile.
+        fresh = await _fetch_swap_order(ctx, verified["id"])
+        fresh_line = next(
+            (ln for ln in ((fresh.get("lineItems") or {}).get("nodes") or []) if ln.get("id") == line["id"]), None
+        )
+        fresh_target = None
+        if fresh_line and fresh_line.get("variant"):
+            fresh_target = next(
+                (v for v in (((fresh_line["variant"].get("product") or {}).get("variants") or {}).get("nodes") or [])
+                 if v.get("id") == target["id"]),
+                None,
+            )
+        if (
+            fresh_line is None
+            or _swap_block_reason(fresh, fresh_line)
+            or order_change_block_reason("swap", fresh, ctx.tenant)
+            or (fresh_line.get("variant") or {}).get("id") != line["variant"]["id"]
+        ):
+            return f"Order {order['name']} changed while we were talking, so nothing was swapped. {TICKET_OFFER}"
+        if not fresh_target or not fresh_target.get("availableForSale"):
+            return f"{product_title} in {new_label} just sold out, so nothing was swapped. {TICKET_OFFER}"
+
+        status, change, money_currency = await _apply_swap(
+            ctx, fresh, fresh_line, fresh_target, f"Customer swapped {summary} through Agentsier chat."
+        )
+        if status == "price_changed":
+            return (
+                f"The swap would change your order total by {_money_text(change or Decimal(0), money_currency)} "
+                "(for example because a discount or tax changes), so I didn't make it. Your order is "
+                "unchanged. I can log a support ticket so the team can help."
+            )
+        if status.startswith("failed:"):
+            detail = status.split(":", 1)[1]
+            logger.warning("order edit failed for %s: %s", order["name"], detail)
+            return f"I couldn't change the item on order {order['name']} ({detail}). {TICKET_OFFER}"
+
+        await _count(ctx, "item_swapped", order["name"])
+        reply = f"Done: on order {order['name']} I swapped {summary}. You'll get an updated order email."
+        if change and change > 0:
+            reply += (
+                f" The new option costs {_money_text(change, money_currency)} more, so Shopify will email "
+                "you an invoice for the difference."
+            )
+        elif change and change < 0:
+            issue = (
+                f"Item swap on order {order['name']}: {summary}. The order total went down by "
+                f"{_money_text(-change, money_currency)}; please refund the difference."
+            )
+            ticket_email = (email or "").strip() or verified.get("email") or None
+            ticket_id = await database.create_ticket(
+                ctx.db_pool, ctx.shop_domain, ctx.conversation_id, ticket_email, issue
+            )
+            _schedule_alert(ctx.tenant, ticket_id, issue, ticket_email, ctx.db_pool)
+            reply += " The new option costs less, so the store team will refund the difference."
+        return reply
+    except OrderVerificationError as exc:
+        return str(exc)
+    except ToolContextError:
+        return _CONTEXT_ERROR_REPLY
+    except ShopifyAPIError as exc:
+        if "access" in str(exc).lower() or "scope" in str(exc).lower():
+            logger.warning("change_item: order editing not permitted for %s", state.get("shop_domain"))
+            return f"I can't change items on this store's orders automatically yet. {TICKET_OFFER}"
+        logger.exception("change_item failed")
         return _API_ERROR_REPLY
 
 

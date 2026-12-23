@@ -127,6 +127,36 @@ def _tenant_row(row: Any) -> dict[str, Any]:
     return data
 
 
+# Self-service order changes (item swaps, merchant rules) and the "Saved for you" counter.
+# Kept in their own tuple (run after _SCHEMA_STATEMENTS) so other branches can extend the main schema freely.
+ORDER_RULE_FIELDS: frozenset[str] = frozenset(
+    {"allow_address_change", "allow_item_swap", "allow_price_change_swaps", "edit_window_hours"}
+)
+UPDATABLE_TENANT_FIELDS = UPDATABLE_TENANT_FIELDS | ORDER_RULE_FIELDS
+
+# Kinds of row in self_service_events. Everything but ticket_created was solved without a human.
+SELF_SERVICE_KINDS: frozenset[str] = frozenset(
+    {"order_cancelled", "address_changed", "item_swapped", "order_lookup", "ticket_created"}
+)
+
+_ORDER_EDIT_SCHEMA: tuple[str, ...] = (
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS allow_address_change BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS allow_item_swap BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS allow_price_change_swaps BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS edit_window_hours INTEGER DEFAULT 0",
+    """
+    CREATE TABLE IF NOT EXISTS self_service_events (
+        id          BIGSERIAL PRIMARY KEY,
+        shop_domain TEXT NOT NULL REFERENCES tenants(shop_domain) ON DELETE CASCADE,
+        kind        TEXT NOT NULL,
+        order_ref   TEXT,
+        created_at  TIMESTAMPTZ DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_self_service_events_shop ON self_service_events(shop_domain, created_at)",
+)
+
+
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS tenants (
@@ -301,7 +331,7 @@ async def init_db(pool: AsyncConnectionPool) -> None:
     await checkpointer.setup()
 
     async with pool.connection() as conn:
-        for statement in _SCHEMA_STATEMENTS:
+        for statement in (*_SCHEMA_STATEMENTS, *_ORDER_EDIT_SCHEMA):
             await conn.execute(statement)
 
         # Give every pre-existing tenant a dashboard token, then enforce uniqueness.
@@ -624,6 +654,7 @@ async def create_ticket(
     if row is None:  # pragma: no cover - RETURNING always yields a row
         raise RuntimeError("Ticket insert returned no row")
     await bump_usage(pool, shop_domain, tickets=1)
+    await record_self_service_event(pool, shop_domain, "ticket_created")
     return int(row["ticket_id"])
 
 
@@ -869,6 +900,66 @@ async def add_tokens(
             )
     except Exception:  # noqa: BLE001
         logger.exception("Could not record token usage for %s", shop_domain)
+
+
+# --------------------------------------------------------------------------
+# "Saved for you": self-service events (no PII: only a keyed hash of the order number)
+# --------------------------------------------------------------------------
+def order_ref_hash(shop_domain: str, order_number: str | None) -> str | None:
+    digits = re.sub(r"\D", "", str(order_number or ""))
+    return keyed_hash(f"{shop_domain}:{digits}", "self-service-order") if digits else None
+
+
+async def record_self_service_event(
+    pool: AsyncConnectionPool, shop_domain: str, kind: str, order_number: str | None = None
+) -> None:
+    """Count one thing the assistant handled. Never raises: counting must not break a chat.
+
+    Order lookups are counted once per order per 24 hours, so a shopper asking twice counts once.
+    """
+    if kind not in SELF_SERVICE_KINDS:
+        raise ValueError(f"Unknown self-service event: {kind}")
+    try:
+        ref = order_ref_hash(shop_domain, order_number)
+        async with pool.connection() as conn:
+            if kind == "order_lookup" and ref:
+                await conn.execute(
+                    """
+                    INSERT INTO self_service_events (shop_domain, kind, order_ref)
+                    SELECT %(s)s, %(k)s, %(r)s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM self_service_events
+                        WHERE shop_domain = %(s)s AND kind = %(k)s AND order_ref = %(r)s
+                          AND created_at > NOW() - INTERVAL '24 hours'
+                    )
+                    """,
+                    {"s": shop_domain, "k": kind, "r": ref},
+                )
+            else:
+                await conn.execute(
+                    "INSERT INTO self_service_events (shop_domain, kind, order_ref) VALUES (%s, %s, %s)",
+                    (shop_domain, kind, ref),
+                )
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not record self-service event for %s", shop_domain)
+
+
+async def self_service_counts(pool: AsyncConnectionPool, shop_domain: str) -> dict[str, int]:
+    """This calendar month's (UTC) self-service event counts, one key per kind (0 when none)."""
+    counts = {kind: 0 for kind in SELF_SERVICE_KINDS}
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            """
+            SELECT kind, count(*) AS n FROM self_service_events
+            WHERE shop_domain = %s AND created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+            GROUP BY kind
+            """,
+            (shop_domain,),
+        )
+        for row in await cursor.fetchall():
+            if row["kind"] in counts:
+                counts[row["kind"]] = int(row["n"])
+    return counts
 
 
 async def list_tenants_with_usage(pool: AsyncConnectionPool) -> list[dict[str, Any]]:

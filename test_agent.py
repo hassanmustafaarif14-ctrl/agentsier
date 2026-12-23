@@ -40,6 +40,7 @@ from shopify_tools import (
     save_support_ticket,
     search_products,
     update_address,
+    change_item,
 )
 
 SHOP = "test-shop.myshopify.com"
@@ -109,6 +110,8 @@ class FakeShopify:
                        variables: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
         self.calls.append((query, variables or {}))
         assert shop_domain == SHOP and access_token == TOKEN
+        if "SwapOrder" in query or "orderEdit" in query:
+            return self.order_edit(query, variables or {})
         if "orderCancel" in query:
             self.cancel_queries.append(query)
             if not self.cancel_stays:
@@ -136,6 +139,41 @@ class FakeShopify:
             return self.products
         raise AssertionError(f"Unexpected query: {query[:60]}")
 
+    # Order editing (item swaps): a SwapOrder read plus begin / add / set quantity / commit.
+    swap_order: dict[str, Any] | None = None
+    calc_outstanding: str | None = None  # outstanding balance the staged edit reports (None = unchanged)
+    edit_errors: dict[str, str] = {}
+
+    def order_edit(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        order = self.swap_order
+        assert order is not None, "set shopify.swap_order first"
+        errors = lambda name: [{"field": None, "message": self.edit_errors[name]}] if name in self.edit_errors else []
+        if "SwapOrder" in query:
+            assert variables == {"id": order["id"]}
+            return {"order": order}
+        if "orderEditBegin" in query:
+            nodes = [{"id": ln["id"].replace("LineItem", "CalculatedLineItem"), "quantity": ln["currentQuantity"],
+                      "variant": {"id": ln["variant"]["id"]}} for ln in order["lineItems"]["nodes"]]
+            return {"orderEditBegin": {"calculatedOrder": {"id": "gid://shopify/CalculatedOrder/77",
+                                                           "lineItems": {"nodes": nodes}},
+                                       "userErrors": errors("begin")}}
+        if "orderEditAddVariant" in query:
+            return {"orderEditAddVariant": {"calculatedLineItem": {"id": "gid://shopify/CalculatedLineItem/new", "quantity": 1},
+                                            "userErrors": errors("add")}}
+        if "orderEditSetQuantity" in query:
+            amount = self.calc_outstanding if self.calc_outstanding is not None else order["totalOutstandingSet"]["shopMoney"]["amount"]
+            return {"orderEditSetQuantity": {"calculatedOrder": {
+                "id": "gid://shopify/CalculatedOrder/77",
+                "totalOutstandingSet": {"shopMoney": {"amount": amount, "currencyCode": "USD"}}},
+                "userErrors": errors("remove")}}
+        if "orderEditCommit" in query:
+            return {"orderEditCommit": {"order": {"id": order["id"], "name": order["name"]}, "userErrors": errors("commit")}}
+        raise AssertionError(f"Unexpected order edit query: {query[:60]}")
+
+    def edit_calls(self) -> list[str]:
+        names = ("orderEditBegin", "orderEditAddVariant", "orderEditSetQuantity", "orderEditCommit")
+        return [next(n for n in names if n in q) for q, _ in self.calls if any(n in q for n in names)]
+
     @property
     def mutations(self) -> int:
         return sum(1 for q, _ in self.calls if "mutation" in q)
@@ -154,6 +192,7 @@ def shopify(monkeypatch: pytest.MonkeyPatch) -> FakeShopify:
     fake.failures = []           # subjects recorded for failed lookups
     fake.bumps = []              # usage counters bumped by the tools
     fake.alert_marks = []        # (ticket_id, sent, error)
+    fake.events = []             # (kind, order_number) self-service events recorded by the tools
 
     async def get_tenant(_pool: Any, shop: str) -> dict[str, Any]:
         return {**fake.tenant, "shop_domain": shop}
@@ -176,9 +215,14 @@ def shopify(monkeypatch: pytest.MonkeyPatch) -> FakeShopify:
     async def mark_alert(_pool: Any, ticket_id: int, sent: bool, error: str | None) -> None:
         fake.alert_marks.append((ticket_id, sent, error))
 
+    async def record_event(_pool: Any, shop: str, kind: str, order_number: str | None = None) -> None:
+        assert kind in database.SELF_SERVICE_KINDS
+        fake.events.append((kind, order_number))
+
     for name, fn in (("get_tenant", get_tenant), ("lookup_blocked", lookup_blocked),
                      ("record_lookup_failure", record_failure), ("bump_usage", bump_usage),
-                     ("set_conversation_email_hash", set_hash), ("mark_ticket_alert", mark_alert)):
+                     ("set_conversation_email_hash", set_hash), ("mark_ticket_alert", mark_alert),
+                     ("record_self_service_event", record_event)):
         monkeypatch.setattr(shopify_tools.database, name, fn)
     monkeypatch.setattr(shopify_tools, "_storefront_published", storefront_published)
     return fake
@@ -554,7 +598,7 @@ async def test_search_products_reports_no_in_stock_matches(shopify: FakeShopify)
 def test_specialists_bind_only_allowed_tools() -> None:
     names = {route: {t.name for t in tools} for route, tools in agent_graph.SPECIALIST_TOOLS.items()}
     assert names == {
-        "order": {"fetch_order", "cancel_order", "update_address", "read_faq", "save_support_ticket"},
+        "order": {"fetch_order", "cancel_order", "update_address", "change_item", "read_faq", "save_support_ticket"},
         "sales": {"search_products", "read_faq"},
         "policy": {"read_faq", "save_support_ticket"},
         "escalation": {"save_support_ticket", "read_faq"},
@@ -1909,3 +1953,354 @@ async def test_demo_scrape_puts_best_sellers_first_and_reads_the_logo(monkeypatc
     del pages["/collections/best-sellers/products.json?limit=12"]  # no such collection: normal order
     plain = await main._scrape_store("https://shop.example")
     assert [p["handle"] for p in plain["catalog"]["products"]] == ["old", "hit", "other"]
+
+# ==========================================================================
+# 21. Item swaps (change_item), merchant order rules, "Saved for you" counter
+# ==========================================================================
+def _hoodie_variant(vid: str, size: str, price: str = "40.00", available: bool = True) -> dict[str, Any]:
+    return {"id": f"gid://shopify/ProductVariant/{vid}", "title": f"Black / {size}", "price": price,
+            "availableForSale": available,
+            "selectedOptions": [{"name": "Color", "value": "Black"}, {"name": "Size", "value": size}]}
+
+
+def make_swap_order(**overrides: Any) -> dict[str, Any]:
+    variants = [_hoodie_variant("1", "M"), _hoodie_variant("2", "L"), _hoodie_variant("3", "XL", available=False),
+                _hoodie_variant("4", "XXL", price="45.00")]
+    hoodie = {
+        "id": "gid://shopify/LineItem/501", "title": "Hoodie", "quantity": 1, "currentQuantity": 1,
+        "unfulfilledQuantity": 1, "variantTitle": "Black / M",
+        "originalUnitPriceSet": {"shopMoney": {"amount": "40.0", "currencyCode": "USD"}},
+        "variant": {**variants[0], "product": {"id": "gid://shopify/Product/9", "title": "Hoodie",
+                                                "hasOnlyDefaultVariant": False, "variants": {"nodes": variants}}},
+    }
+    order = {"id": "gid://shopify/Order/9001", "name": "#1001", "cancelledAt": None, "createdAt": None,
+             "displayFulfillmentStatus": "UNFULFILLED",
+             "totalOutstandingSet": {"shopMoney": {"amount": "0.0", "currencyCode": "USD"}},
+             "lineItems": {"nodes": [hoodie]}}
+    order.update(overrides)
+    return order
+
+
+SWAP_ARGS = {"order_number": "#1001", "email": "buyer@example.com", "phone": "", "item": "hoodie",
+             "new_options": "Size L"}
+
+
+async def swap_once(shopify: FakeShopify, **args: Any) -> str:
+    """Call change_item outside a graph: any interrupt() would raise, so this is for refusals only."""
+    return await change_item.ainvoke({**SWAP_ARGS, **args, "state": make_state()}, config=make_config())
+
+
+@pytest.mark.asyncio
+async def test_swap_asks_for_confirmation_then_edits_the_order(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    graph, config = build_tool_graph(change_item, SWAP_ARGS), make_config()
+    await graph.ainvoke({**make_state(), "messages": [HumanMessage(content="size L please")]}, config)
+    prompt = pending_interrupts(await graph.aget_state(config))[0].value
+    assert prompt["type"] == "confirm_swap" and prompt["yes_label"] == "Yes, swap it"
+    assert "Hoodie (Color Black, Size M) -> Hoodie (Color Black, Size L)" in prompt["message"]
+    assert shopify.mutations == 0 and shopify.edit_calls() == []
+
+    final = await graph.ainvoke(Command(resume=True), config)
+    assert shopify.edit_calls() == ["orderEditBegin", "orderEditAddVariant", "orderEditSetQuantity", "orderEditCommit"]
+    added = next(v for q, v in shopify.calls if "orderEditAddVariant" in q)
+    assert added == {"id": "gid://shopify/CalculatedOrder/77", "variantId": "gid://shopify/ProductVariant/2", "quantity": 1}
+    removed = next(v for q, v in shopify.calls if "orderEditSetQuantity" in q)
+    assert removed["lineItemId"] == "gid://shopify/CalculatedLineItem/501"
+    commit_query = next(q for q, _ in shopify.calls if "orderEditCommit" in q)
+    assert "notifyCustomer: true" in commit_query
+    assert "swapped" in final["messages"][-1].content and ("item_swapped", "#1001") in shopify.events
+
+
+@pytest.mark.asyncio
+async def test_swap_refuses_out_of_stock_and_unknown_options_without_asking(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    sold_out = await swap_once(shopify, new_options="XL")
+    assert "out of stock" in sold_out and "unchanged" in sold_out
+    unknown = await swap_once(shopify, new_options="Size 3XL in purple")
+    assert "couldn't match" in unknown and "Size: L, M, XL, XXL" in unknown
+    same = await swap_once(shopify, new_options="M")
+    assert "already has" in same
+    assert shopify.mutations == 0 and shopify.events == []
+
+
+@pytest.mark.asyncio
+async def test_swap_with_a_different_price_is_blocked_unless_the_store_allows_it(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    blocked = await swap_once(shopify, new_options="XXL")
+    assert "different price" in blocked and "45.00 USD instead of 40.00 USD" in blocked and shopify.mutations == 0
+
+    shopify.tenant["allow_price_change_swaps"] = True
+    graph, config = build_tool_graph(change_item, {**SWAP_ARGS, "new_options": "XXL"}), make_config()
+    await graph.ainvoke({**make_state(), "messages": [HumanMessage(content="xxl")]}, config)
+    assert "45.00 USD instead of 40.00 USD" in pending_interrupts(await graph.aget_state(config))[0].value["message"]
+    shopify.calc_outstanding = "5.0"  # Shopify will invoice the difference
+    final = await graph.ainvoke(Command(resume=True), config)
+    assert "orderEditCommit" in shopify.edit_calls() and "invoice" in final["messages"][-1].content
+
+
+@pytest.mark.asyncio
+async def test_swap_is_not_committed_when_the_edit_changes_the_balance(shopify: FakeShopify) -> None:
+    # Same list price, but the order total still moves (e.g. a line discount is lost): do not commit.
+    shopify.swap_order = make_swap_order()
+    shopify.calc_outstanding = "6.0"
+    final = await run_to_end(build_tool_graph(change_item, SWAP_ARGS), make_config(), True)
+    assert "orderEditCommit" not in shopify.edit_calls() and "6.00 USD" in final["messages"][-1].content
+    assert "unchanged" in final["messages"][-1].content and shopify.events == []
+
+
+@pytest.mark.asyncio
+async def test_swap_is_refused_for_fulfilled_orders_and_shipped_lines(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order(displayFulfillmentStatus="FULFILLED")
+    assert "no longer be changed" in await swap_once(shopify)
+    shopify.swap_order = make_swap_order(displayFulfillmentStatus="PARTIALLY_FULFILLED")
+    assert "no longer be changed" in await swap_once(shopify)
+    order = make_swap_order()
+    order["lineItems"]["nodes"][0]["unfulfilledQuantity"] = 0
+    shopify.swap_order = order
+    assert "already been (partly) shipped" in await swap_once(shopify)
+    order = make_swap_order()
+    order["lineItems"]["nodes"][0]["merchantEditable"] = False
+    shopify.swap_order = order
+    assert "can't be edited" in await swap_once(shopify)
+    shopify.swap_order = make_swap_order(cancelledAt="2026-12-01T00:00:00Z")
+    assert "cancelled" in await swap_once(shopify)
+    assert shopify.mutations == 0
+
+
+@pytest.mark.asyncio
+async def test_switched_off_rules_block_swaps_cancels_and_address_changes(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    shopify.tenant.update(allow_item_swap=False, allow_auto_cancel=False, allow_address_change=False)
+    swap = await swap_once(shopify)
+    cancel = await cancel_order.ainvoke({**CANCEL_ARGS, "state": make_state()}, config=make_config())
+    address = await update_address.ainvoke({**ADDRESS_ARGS, "state": make_state()}, config=make_config())
+    assert "doesn't allow size or colour changes" in swap and "support ticket" in swap
+    assert "doesn't allow automatic cancellations" in cancel
+    assert "doesn't allow address changes" in address and "support ticket" in address
+    assert shopify.calls == []  # refused before the order is even looked up
+
+
+@pytest.mark.asyncio
+async def test_edit_window_blocks_changes_on_older_orders(shopify: FakeShopify) -> None:
+    shopify.tenant.update(edit_window_hours=2, cancellation_window_hours=0)
+    old = "2026-01-01T00:00:00Z"
+    shopify.swap_order = make_swap_order(createdAt=old)
+    shopify.order = make_order(createdAt=old)
+    for result in (
+        await swap_once(shopify),
+        await cancel_order.ainvoke({**CANCEL_ARGS, "state": make_state()}, config=make_config()),
+        await update_address.ainvoke({**ADDRESS_ARGS, "state": make_state()}, config=make_config()),
+    ):
+        assert "within 2 hours of being placed" in result and "support ticket" in result
+    assert shopify.mutations == 0
+
+    now = shopify_tools.datetime.now(shopify_tools.timezone.utc)
+    recent = {"createdAt": (now - shopify_tools.timedelta(minutes=30)).isoformat()}
+    assert shopify_tools.order_change_block_reason("swap", recent, shopify.tenant) is None
+    assert shopify_tools.order_change_block_reason("swap", {"createdAt": old}, {"edit_window_hours": 0}) is None
+
+
+@pytest.mark.asyncio
+async def test_declined_swap_changes_nothing(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    final = await run_to_end(build_tool_graph(change_item, SWAP_ARGS), make_config(), False)
+    assert "aborted" in final["messages"][-1].content and shopify.edit_calls() == [] and shopify.events == []
+
+
+@pytest.mark.asyncio
+async def test_swap_rechecks_after_confirmation(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    graph, config = build_tool_graph(change_item, SWAP_ARGS), make_config()
+    await graph.ainvoke({**make_state(), "messages": [HumanMessage(content="L")]}, config)
+    shopify.swap_order = make_swap_order(displayFulfillmentStatus="FULFILLED")  # shipped meanwhile
+    final = await graph.ainvoke(Command(resume=True), config)
+    assert shopify.edit_calls() == [] and "no longer be changed" in final["messages"][-1].content
+
+
+@pytest.mark.asyncio
+async def test_swap_asks_which_item_when_the_order_has_several(shopify: FakeShopify) -> None:
+    order = make_swap_order()
+    tee = {**order["lineItems"]["nodes"][0], "id": "gid://shopify/LineItem/502", "title": "Tee"}
+    order["lineItems"]["nodes"].append(tee)
+    shopify.swap_order = order
+    question = await swap_once(shopify, item="")
+    assert "Which item" in question and "Hoodie" in question and "Tee" in question
+    line, _ = shopify_tools.pick_line_item(order["lineItems"]["nodes"], "the tee please")
+    assert line is not None and line["title"] == "Tee"
+
+
+@pytest.mark.asyncio
+async def test_swap_reports_shopify_edit_errors_and_missing_scope(shopify: FakeShopify) -> None:
+    shopify.swap_order = make_swap_order()
+    shopify.edit_errors = {"add": "This variant is not stocked at this location."}
+    final = await run_to_end(build_tool_graph(change_item, SWAP_ARGS), make_config(), True)
+    assert "not stocked" in final["messages"][-1].content and "orderEditCommit" not in shopify.edit_calls()
+
+    shopify.edit_errors = {}
+    original = shopify.order_edit
+
+    def no_scope(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        if "SwapOrder" in query:
+            return original(query, variables)
+        raise ShopifyAPIError("GraphQL error: Access denied for orderEditBegin field. Required access: write_order_edits")
+
+    shopify.order_edit = no_scope  # type: ignore[method-assign]
+    final = await run_to_end(build_tool_graph(change_item, SWAP_ARGS), make_config(), True)
+    assert "can't change items on this store's orders automatically yet" in final["messages"][-1].content
+
+
+@pytest.mark.asyncio
+async def test_demo_swap_is_simulated_after_confirmation(shopify: FakeShopify, monkeypatch: pytest.MonkeyPatch) -> None:
+    shopify.tenant.update(is_demo=True, demo_catalog={"currency": "USD", "host": "d.com", "products": [DEMO_BOARD]})
+    asked: list[Any] = []
+    monkeypatch.setattr(shopify_tools, "interrupt", lambda payload: asked.append(payload) or True)
+    shipped = await swap_once(shopify, order_number="#1001", email="", item="")
+    assert "FULFILLED" in shipped and asked == []
+    done = await swap_once(shopify, order_number="#1002", email="", item="", new_options="Size 158")
+    assert asked[0]["type"] == "confirm_swap" and "Sandbox" in asked[0]["message"]
+    assert "in this sandbox" in done and "Size 158" in done
+    assert await swap_once(shopify, order_number="42", email="") == shopify_tools.DEMO_ORDERS_HINT
+    assert shopify.calls == [] and shopify.events == []  # demos never touch Shopify or the counter
+
+
+@pytest.mark.asyncio
+async def test_self_service_wins_are_counted(shopify: FakeShopify) -> None:
+    await fetch_order.ainvoke({"order_number": "1001", "email": "buyer@example.com", "phone": "", "state": make_state()},
+                              config=make_config())
+    await run_to_end(build_tool_graph(cancel_order, CANCEL_ARGS), make_config(), True)
+    shopify.order = make_order()
+    await run_to_end(build_tool_graph(update_address, ADDRESS_ARGS), make_config("c1"), True)
+    kinds = [kind for kind, _ in shopify.events]
+    assert kinds == ["order_lookup", "order_cancelled", "address_changed"]
+    assert all(number == "#1001" for _, number in shopify.events)
+
+
+class EventConn:
+    def __init__(self, log: list[tuple[str, Any]], rows: list[dict[str, Any]]) -> None:
+        self.log, self.rows = log, rows
+
+    async def execute(self, query: str, params: Any = ()) -> Any:
+        self.log.append((" ".join(query.split()), params))
+        rows = self.rows
+
+        class Cursor:
+            async def fetchall(self) -> list[dict[str, Any]]:
+                return rows
+
+            async def fetchone(self) -> dict[str, Any]:
+                return {"ticket_id": 12}
+
+        return Cursor()
+
+
+class EventPool:
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self.log: list[tuple[str, Any]] = []
+        self.rows = rows or []
+
+    @asynccontextmanager
+    async def connection(self):  # type: ignore[no-untyped-def]
+        yield EventConn(self.log, self.rows)
+
+
+@pytest.mark.asyncio
+async def test_event_rows_hold_only_a_hashed_order_ref_and_lookups_are_deduplicated() -> None:
+    pool = EventPool()
+    await database.record_self_service_event(pool, SHOP, "item_swapped", "#1001")  # type: ignore[arg-type]
+    await database.record_self_service_event(pool, SHOP, "order_lookup", "1001")  # type: ignore[arg-type]
+    swap_sql, swap_params = pool.log[0]
+    assert swap_sql.startswith("INSERT INTO self_service_events") and "#1001" not in str(swap_params)
+    assert swap_params[2] == database.order_ref_hash(SHOP, "1001") and len(swap_params[2]) == 64
+    lookup_sql, lookup_params = pool.log[1]
+    assert "NOT EXISTS" in lookup_sql and "24 hours" in lookup_sql and lookup_params["r"] == swap_params[2]
+    with pytest.raises(ValueError):
+        await database.record_self_service_event(pool, SHOP, "made_up", None)  # type: ignore[arg-type]
+
+    class Broken:
+        def connection(self) -> Any:
+            raise RuntimeError("db down")
+
+    await database.record_self_service_event(Broken(), SHOP, "ticket_created")  # type: ignore[arg-type]  # never raises
+
+    counts = await database.self_service_counts(  # type: ignore[arg-type]
+        EventPool([{"kind": "item_swapped", "n": 3}, {"kind": "ticket_created", "n": 2}]), SHOP)
+    assert counts["item_swapped"] == 3 and counts["ticket_created"] == 2 and counts["order_cancelled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_creating_a_ticket_counts_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: list[str] = []
+
+    async def bump(*_: Any, **__: Any) -> None:
+        return None
+
+    async def record(_pool: Any, shop: str, kind: str, order_number: str | None = None) -> None:
+        recorded.append(kind)
+
+    monkeypatch.setattr(database, "bump_usage", bump)
+    monkeypatch.setattr(database, "record_self_service_event", record)
+    assert await database.create_ticket(EventPool(), SHOP, "c1", None, "Help") == 12  # type: ignore[arg-type]
+    assert recorded == ["ticket_created"]
+
+
+def test_saved_for_you_view_estimates_time_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    view = main.saved_for_you_view({"order_lookup": 10, "order_cancelled": 2, "address_changed": 1,
+                                    "item_swapped": 3, "ticket_created": 4})
+    assert view["solved_without_ticket"] == 16 and view["tickets_created"] == 4
+    assert view["minutes_saved"] == 64 and view["time_saved_label"] == "1 h 4 min"
+    assert {r["key"]: r["value"] for r in view["rows"]}["item_swapped"] == 3
+    monkeypatch.setenv("SAVED_MINUTES_PER_ACTION", "10")
+    assert main.saved_for_you_view({"item_swapped": 1})["time_saved_label"] == "10 min"
+
+
+def test_dashboard_shows_saved_for_you_and_order_rules(dash: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def counts(_pool: Any, shop: str) -> dict[str, int]:
+        assert shop == SHOP
+        return {"order_lookup": 5, "item_swapped": 1, "ticket_created": 2}
+
+    monkeypatch.setattr(main.database, "self_service_counts", counts)
+    page = dash.get(f"/merchant/{SHOP}?token={TOKEN_A}")
+    assert "Saved for you this month" in page.text and "Order changes in chat" in page.text
+    assert '"allow_item_swap": true' in page.text and '"allow_price_change_swaps": false' in page.text
+    saved = dash.get(f"/merchant/{SHOP}/saved")
+    assert saved.status_code == 200 and saved.json()["solved_without_ticket"] == 6
+    assert saved.json()["minutes_saved"] == 24
+    assert TestClient(main.app, base_url="https://testserver").get(f"/merchant/{SHOP}/saved").status_code == 401
+
+    async def broken(_pool: Any, shop: str) -> dict[str, int]:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(main.database, "self_service_counts", broken)
+    assert dash.get(f"/merchant/{SHOP}/saved").json()["minutes_saved"] == 0
+
+
+def test_order_rule_settings_are_validated_saved_and_loaded(dash: TestClient) -> None:
+    url = f"/merchant/{SHOP}/settings?token={TOKEN_A}"
+    assert dash.post(url, json={"edit_window_hours": -1}).status_code == 422
+    assert dash.post(url, json={"allow_item_swap": "maybe"}).status_code == 422
+    ok = dash.post(url, json={"allow_address_change": False, "allow_item_swap": True,
+                              "allow_price_change_swaps": True, "edit_window_hours": 12})
+    assert ok.status_code == 200
+    assert dash.saved == {"allow_address_change": False, "allow_item_swap": True,  # type: ignore[attr-defined]
+                          "allow_price_change_swaps": True, "edit_window_hours": 12}
+    settings = ok.json()["settings"]
+    assert settings["allow_address_change"] is False and settings["edit_window_hours"] == 12
+    # Stores that never saved these settings get the safe defaults.
+    defaults = main._settings_view({})
+    assert defaults["allow_address_change"] and defaults["allow_item_swap"]
+    assert not defaults["allow_price_change_swaps"] and defaults["edit_window_hours"] == 0
+    assert database.ORDER_RULE_FIELDS <= database.UPDATABLE_TENANT_FIELDS
+
+
+def test_order_editing_scope_is_requested_everywhere() -> None:
+    root = __import__("pathlib").Path(__file__).resolve().parent
+    assert "write_order_edits" in main.OAUTH_SCOPES.split(",")
+    for toml in ("shopify-app/shopify.app.toml", "shopify-app/agentsier-support-ai/shopify.app.toml",
+                 "shopify.app.toml.example"):
+        assert "write_order_edits" in (root / toml).read_text(), toml
+
+
+def test_router_and_order_prompt_know_about_item_swaps() -> None:
+    assert "size/colour" in agent_graph._ROUTER_PROMPT and "ALREADY ORDERED" in agent_graph._ROUTER_PROMPT
+    prompt = agent_graph._system_prompt("order", make_state())
+    assert "change_item" in prompt and "same price" in prompt

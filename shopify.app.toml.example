@@ -11,7 +11,7 @@ embedded = false
 
 [access_scopes]
 # Must match OAUTH_SCOPES in main.py. Add read_all_orders only if shoppers need orders older than ~60 days.
-scopes = "read_orders,write_orders,read_products,write_app_proxy"
+scopes = "read_orders,write_orders,write_order_edits,read_products,write_app_proxy"
 use_legacy_install_flow = true  # the backend runs its own OAuth at /shopify/install
 
 [auth]

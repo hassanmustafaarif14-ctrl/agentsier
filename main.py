@@ -52,7 +52,8 @@ from shopify_tools import (
 
 logger = logging.getLogger("main")
 
-OAUTH_SCOPES = "read_orders,write_orders,read_products,write_app_proxy"
+# write_order_edits: item swaps (change_item) use Shopify order editing. Keep in sync with shopify.app.toml.
+OAUTH_SCOPES = "read_orders,write_orders,write_order_edits,read_products,write_app_proxy"
 SHOP_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9\-]*\.myshopify\.com$")
 STATE_COOKIE = "shopify_oauth_state"
 PROXY_MAX_AGE_SECONDS = 90
@@ -931,6 +932,10 @@ class TenantUpdate(BaseModel):
     faq_markdown: str | None = Field(default=None, max_length=50_000)
     escalation_email: str | None = Field(default=None, max_length=254)
     allow_auto_cancel: bool | None = None
+    allow_address_change: bool | None = None
+    allow_item_swap: bool | None = None
+    allow_price_change_swaps: bool | None = None
+    edit_window_hours: int | None = Field(default=None, ge=0, le=8760)
     webhook_url: str | None = Field(default=None, max_length=500)
     whatsapp_number: str | None = Field(default=None, max_length=30)
     cancellation_window_hours: int | None = Field(default=None, ge=0, le=8760)
@@ -993,6 +998,23 @@ PLAN_TIERS = ("trial", "starter", "growth", "pro", "custom", "demo")
 OFFER_CODE_RE = re.compile(r"^[A-Za-z0-9_\-]{0,40}$")
 
 
+def _clean_order_rule(key: str, value: Any) -> Any:
+    """Self-service order rules: on/off switches and the edit window in hours (0 = until fulfilled)."""
+    if key == "edit_window_hours":
+        if isinstance(value, bool):
+            raise _invalid("edit_window_hours must be a whole number")
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise _invalid("edit_window_hours must be a whole number") from None
+        if not 0 <= number <= 8760:
+            raise _invalid("edit_window_hours must be between 0 and 8760")
+        return number
+    if not isinstance(value, bool):
+        raise _invalid(f"{key} must be true or false")
+    return value
+
+
 async def _clean_tenant_fields(fields: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalise tenant settings. Shared by the admin API and the dashboard."""
     cleaned: dict[str, Any] = {}
@@ -1011,6 +1033,9 @@ async def _clean_tenant_fields(fields: dict[str, Any]) -> dict[str, Any]:
             if not 0 <= number <= upper:
                 raise _invalid(f"{key} must be between 0 and {upper}")
             cleaned[key] = number
+            continue
+        if key in database.ORDER_RULE_FIELDS:
+            cleaned[key] = _clean_order_rule(key, value)
             continue
         if value is not None and not isinstance(value, str):
             raise _invalid(f"{key} must be text")
@@ -1208,6 +1233,35 @@ DASHBOARD_HTML = r"""<!doctype html>
   __BANNER__
 
   <section class="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-3">__CARDS__</section>
+  <script>
+  function savedForYou() {
+    const base = JSON.parse(document.getElementById('init').textContent).base;
+    return {
+      data: null,
+      async load() {
+        try {
+          const res = await fetch(base + '/saved', { headers: { 'X-Requested-With': 'dashboard' } });
+          if (res.ok) this.data = await res.json();
+        } catch (e) { this.data = null; }
+      },
+    };
+  }
+  </script>
+  <section id="saved-for-you" x-data="savedForYou()" x-init="load()" x-show="data" x-cloak
+           class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-5 shadow-sm">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 class="font-semibold text-emerald-900">Saved for you this month</h2>
+      <p class="text-sm text-emerald-800" x-show="data">
+        About <strong x-text="data && data.time_saved_label"></strong> of support work
+        (<span x-text="data && data.minutes_per_action"></span> min per request handled without a ticket)</p>
+    </div>
+    <div class="mt-3 grid grid-cols-2 gap-3 text-sm sm:grid-cols-6">
+      <template x-for="row in (data ? data.rows : [])" :key="row.key">
+        <div class="rounded-lg bg-white p-3"><p class="text-xs text-slate-500" x-text="row.label"></p>
+          <p class="mt-1 text-2xl font-semibold" x-text="row.value"></p></div>
+      </template>
+    </div>
+  </section>
 
   <nav class="mt-8 flex flex-wrap gap-2 text-sm">__TABS__</nav>
   <section class="mt-3 overflow-x-auto rounded-xl border bg-white shadow-sm">
@@ -1298,6 +1352,18 @@ DASHBOARD_HTML = r"""<!doctype html>
           <input x-model="form.whatsapp_number" class="mt-1 w-full rounded-lg border px-3 py-2" placeholder="+923001234567"></label>
         <label class="flex items-center gap-2"><input type="checkbox" x-model="form.allow_auto_cancel">
           <span>Let the assistant cancel unfulfilled orders (after the shopper confirms)</span></label>
+        <div class="rounded-lg border p-3">
+          <p class="font-medium">Order changes in chat</p>
+          <p class="mt-1 text-xs text-slate-500">Only unshipped orders, and the shopper always confirms first.</p>
+          <label class="mt-2 flex items-center gap-2"><input type="checkbox" x-model="form.allow_address_change">
+            <span>Let shoppers change the shipping address</span></label>
+          <label class="mt-2 flex items-center gap-2"><input type="checkbox" x-model="form.allow_item_swap">
+            <span>Let shoppers swap an item's size, colour or other option</span></label>
+          <label class="mt-2 flex items-center gap-2"><input type="checkbox" x-model="form.allow_price_change_swaps">
+            <span>Also allow swaps that change the price (Shopify emails an invoice for any extra; refunds become a ticket)</span></label>
+          <label class="mt-2 block"><span class="text-xs text-slate-600">Allow cancellations, address changes and swaps only within this many hours of ordering (0 = until the order ships)</span>
+            <input x-model.number="form.edit_window_hours" type="number" min="0" max="8760" class="mt-1 w-full rounded-lg border px-3 py-2"></label>
+        </div>
         <div class="rounded-lg border p-3">
           <p class="font-medium">Cancellation rules</p>
           <label class="mt-2 block"><span class="text-xs text-slate-600">Allow cancellation within this many hours of ordering (0 = no limit)</span>
@@ -1458,6 +1524,10 @@ def _settings_view(tenant: dict[str, Any]) -> dict[str, Any]:
         "webhook_url": tenant.get("webhook_url") or "",
         "whatsapp_number": tenant.get("whatsapp_number") or "",
         "allow_auto_cancel": bool(tenant.get("allow_auto_cancel")),
+        "allow_address_change": tenant.get("allow_address_change") is not False,
+        "allow_item_swap": tenant.get("allow_item_swap") is not False,
+        "allow_price_change_swaps": bool(tenant.get("allow_price_change_swaps")),
+        "edit_window_hours": int(tenant.get("edit_window_hours") or 0),
         "cancellation_window_hours": int(tenant.get("cancellation_window_hours") or 0),
         "non_cancellable_tags": tenant.get("non_cancellable_tags") or "",
         "retention_offer_enabled": bool(tenant.get("retention_offer_enabled")),
@@ -1787,6 +1857,59 @@ async def merchant_release(
     return _json({"ok": True, "human_takeover": False})
 
 
+SAVED_MINUTES_PER_ACTION = 4  # estimated agent minutes per request handled without a ticket
+_SAVED_ROWS = (
+    ("order_lookup", "Order & tracking answers"),
+    ("order_cancelled", "Cancellations"),
+    ("address_changed", "Address changes"),
+    ("item_swapped", "Item swaps"),
+)
+
+
+def _minutes_per_action() -> int:
+    try:
+        return max(0, int(os.environ.get("SAVED_MINUTES_PER_ACTION", SAVED_MINUTES_PER_ACTION)))
+    except ValueError:
+        return SAVED_MINUTES_PER_ACTION
+
+
+def saved_for_you_view(counts: dict[str, int]) -> dict[str, Any]:
+    """Dashboard "Saved for you" numbers: requests solved without a human, and the time that saved."""
+    solved = sum(int(counts.get(key, 0)) for key, _ in _SAVED_ROWS)
+    tickets = int(counts.get("ticket_created", 0))
+    minutes = solved * _minutes_per_action()
+    hours, rest = divmod(minutes, 60)
+    label = f"{hours} h {rest} min" if hours else f"{rest} min"
+    rows = [{"key": key, "label": label_text, "value": int(counts.get(key, 0))} for key, label_text in _SAVED_ROWS]
+    rows.append({"key": "solved", "label": "Solved without a ticket", "value": solved})
+    rows.append({"key": "ticket_created", "label": "Tickets created", "value": tickets})
+    return {
+        "period": database.current_period(),
+        "counts": {k: int(v) for k, v in counts.items()},
+        "solved_without_ticket": solved,
+        "tickets_created": tickets,
+        "minutes_per_action": _minutes_per_action(),
+        "minutes_saved": minutes,
+        "time_saved_label": label,
+        "rows": rows,
+    }
+
+
+@app.get("/merchant/{shop_domain}/saved")
+async def merchant_saved_for_you(
+    request: Request,
+    shop_domain: str,
+    auth: MerchantAuth = Depends(merchant_auth),
+) -> JSONResponse:
+    """This month's self-service counts for the dashboard's "Saved for you" card."""
+    try:
+        counts = await database.self_service_counts(request.app.state.db_pool, shop_domain)
+    except Exception:  # noqa: BLE001 - the card is informational; never break the dashboard
+        logger.exception("Could not load self-service counts for %s", shop_domain)
+        counts = {}
+    return _json(saved_for_you_view(counts))
+
+
 @app.post("/merchant/{shop_domain}/faq/append")
 async def merchant_faq_append(
     request: Request,
@@ -1817,6 +1940,10 @@ class MerchantSettings(BaseModel):
     webhook_url: str | None = Field(default=None, max_length=500)
     whatsapp_number: str | None = Field(default=None, max_length=30)
     allow_auto_cancel: bool | None = None
+    allow_address_change: bool | None = None
+    allow_item_swap: bool | None = None
+    allow_price_change_swaps: bool | None = None
+    edit_window_hours: int | None = Field(default=None, ge=0, le=8760)
     cancellation_window_hours: int | None = Field(default=None, ge=0, le=8760)
     non_cancellable_tags: str | None = Field(default=None, max_length=500)
     retention_offer_enabled: bool | None = None
